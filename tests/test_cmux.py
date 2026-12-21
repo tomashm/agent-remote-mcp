@@ -7,9 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from ringback import cmux, transcripts
-from ringback.backend import Live, Terminal
-from ringback.sessions import Sessions
+from agent_remote_mcp import cmux, transcripts
+from agent_remote_mcp.backend import Live, Terminal
+from agent_remote_mcp.sessions import Sessions
 
 UID = "12345678-0000-4000-8000-0000abcdef12"
 SURFACE = str(uuid4()).upper()
@@ -53,8 +53,8 @@ class AgentTests(unittest.TestCase):
             terminal=Terminal("cmux", SURFACE, "Work", True),
         )
         self.hub = Sessions(self.roots, "cmux")
-        self.enterContext(patch("ringback.sessions.claude_sessions", return_value=[]))
-        self.enterContext(patch("ringback.codex.discover", return_value=[]))
+        self.enterContext(patch("agent_remote_mcp.sessions.claude_sessions", return_value=[]))
+        self.enterContext(patch("agent_remote_mcp.codex.discover", return_value=[]))
 
     def test_registry_joins_live_terminals_and_prefers_active_row(self):
         old = {
@@ -73,7 +73,7 @@ class AgentTests(unittest.TestCase):
             {"sessions": [old, dead, closed, self.row]},
             {"windows": [{"workspaces": [workspace]}]},
         ]
-        with patch("ringback.cmux.cmux", side_effect=values):
+        with patch("agent_remote_mcp.cmux.cmux", side_effect=values):
             self.assertEqual(cmux.discover(), [self.session])
 
     def test_scope_and_exact_ids(self):
@@ -83,7 +83,7 @@ class AgentTests(unittest.TestCase):
             "session_id": str(uuid4()),
         }
         allowed = {**self.row, "cwd": str(self.root / "src")}
-        with patch("ringback.cmux.active_rows", return_value=[forbidden, allowed]):
+        with patch("agent_remote_mcp.cmux.active_rows", return_value=[forbidden, allowed]):
             session, root = self.hub.resolve("codex/" + UID)
             self.assertEqual(session.summary(root)["directory"], "src")
             for invalid in [
@@ -97,7 +97,7 @@ class AgentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.hub.resolve(invalid)
         with (
-            patch("ringback.cmux.active_rows", return_value=[self.row, self.row]),
+            patch("agent_remote_mcp.cmux.active_rows", return_value=[self.row, self.row]),
             self.assertRaises(ValueError),
         ):
             self.hub.resolve("codex/" + UID)
@@ -107,7 +107,7 @@ class AgentTests(unittest.TestCase):
         state_file.parent.mkdir(parents=True)
         state_file.write_text('{"busy":false}')
         row = {**self.row, "agent": "antigravity"}
-        with patch("ringback.cmux.active_rows", return_value=[row]):
+        with patch("agent_remote_mcp.cmux.active_rows", return_value=[row]):
             agy, _ = self.hub.resolve("agy/" + UID)
             self.assertEqual((agy.agent, agy.state), ("agy", "idle"))
         self.assertEqual(cmux.state({**row, "agent_lifecycle": "needsInput"}), "needs_input")
@@ -163,14 +163,14 @@ class AgentTests(unittest.TestCase):
 
     def test_read_pending_prompt_and_protect_draft(self):
         with (
-            patch("ringback.cmux.rpc", return_value={**INPUT, "waiting_on_human": True}),
-            patch("ringback.cmux.run", return_value="Approve?") as cmd,
+            patch("agent_remote_mcp.cmux.rpc", return_value={**INPUT, "waiting_on_human": True}),
+            patch("agent_remote_mcp.cmux.run", return_value="Approve?") as cmd,
         ):
             self.assertEqual(cmux.screen(self.session), "Approve?")
             cmd.assert_called_once_with("cmux", "read-screen", "--surface", SURFACE)
         with (
-            patch("ringback.cmux.rpc", return_value={**INPUT, "state": "nonempty"}),
-            patch("ringback.cmux.run", return_value="draft"),
+            patch("agent_remote_mcp.cmux.rpc", return_value={**INPUT, "state": "nonempty"}),
+            patch("agent_remote_mcp.cmux.run", return_value="draft"),
             self.assertRaises(ValueError),
         ):
             cmux.screen(self.session)
@@ -178,10 +178,10 @@ class AgentTests(unittest.TestCase):
     def test_message_uses_stdin_and_exact_session(self):
         payload = "one\n--help\n'$HOME'"
         with (
-            patch("ringback.cmux.shutil.which", return_value="/bin/agent-msg"),
-            patch("ringback.cmux.rpc", return_value=INPUT),
+            patch("agent_remote_mcp.cmux.shutil.which", return_value="/bin/agent-msg"),
+            patch("agent_remote_mcp.cmux.rpc", return_value=INPUT),
             patch(
-                "ringback.cmux.run", return_value="sent ABCD1234 to codex abcdef12: queued"
+                "agent_remote_mcp.cmux.run", return_value="sent ABCD1234 to codex abcdef12: queued"
             ) as cmd,
         ):
             receipt = cmux.message(self.session, payload)
@@ -192,10 +192,10 @@ class AgentTests(unittest.TestCase):
     def test_native_message_when_helper_is_absent(self):
         payload = "follow up"
         with (
-            patch("ringback.cmux.shutil.which", return_value=None),
-            patch("ringback.cmux.rpc", return_value=INPUT),
+            patch("agent_remote_mcp.cmux.shutil.which", return_value=None),
+            patch("agent_remote_mcp.cmux.rpc", return_value=INPUT),
             patch(
-                "ringback.cmux.run",
+                "agent_remote_mcp.cmux.run",
                 return_value=json.dumps({"id": UID, "recipient_surface_id": SURFACE}),
             ) as cmd,
         ):
@@ -221,14 +221,14 @@ class AgentTests(unittest.TestCase):
         }
         others = [{**reply, "in_reply_to": "other"}, {**reply, "sender_surface_id": "other"}]
         with patch(
-            "ringback.cmux.cmux",
+            "agent_remote_mcp.cmux.cmux",
             side_effect=[{"messages": [original]}, {"messages": [*others, reply]}],
         ):
             result = cmux.delivery(self.session, "12345678")
             self.assertEqual(result["direct_replies"], [{"time": "now", "text": "fixed"}])
         with (
             patch(
-                "ringback.cmux.cmux",
+                "agent_remote_mcp.cmux.cmux",
                 return_value={"messages": [{**original, "sender_surface_id": "other"}]},
             ),
             self.assertRaises(ValueError),
@@ -236,7 +236,7 @@ class AgentTests(unittest.TestCase):
             cmux.delivery(self.session, "12345678")
 
     def test_escape_only_during_active_turn(self):
-        with patch("ringback.cmux.rpc") as rpc, patch("ringback.cmux.run") as cmd:
+        with patch("agent_remote_mcp.cmux.rpc") as rpc, patch("agent_remote_mcp.cmux.run") as cmd:
             for condition in [
                 {"state": "nonempty"},
                 {"waiting_on_human": True},
@@ -255,9 +255,9 @@ class AgentTests(unittest.TestCase):
 
     def test_unconfirmed_foreground_and_human_prompts_remove_controls(self):
         with (
-            patch("ringback.cmux.discover", return_value=[self.session]),
-            patch("ringback.cmux.rpc") as rpc,
-            patch("ringback.cmux.run") as command,
+            patch("agent_remote_mcp.cmux.discover", return_value=[self.session]),
+            patch("agent_remote_mcp.cmux.rpc") as rpc,
+            patch("agent_remote_mcp.cmux.run") as command,
         ):
             for condition in [{"agent": False}, {"waiting_on_human": True}]:
                 rpc.return_value = {**INPUT, **condition}
@@ -275,8 +275,8 @@ class AgentTests(unittest.TestCase):
     def test_agy_unknown_state_requires_a_recognized_empty_prompt(self):
         agy = replace(self.session, agent="agy")
         with (
-            patch("ringback.cmux.rpc", return_value={**INPUT, "state": "unknown"}),
-            patch("ringback.cmux.run") as cmd,
+            patch("agent_remote_mcp.cmux.rpc", return_value={**INPUT, "state": "unknown"}),
+            patch("agent_remote_mcp.cmux.run") as cmd,
         ):
             cmd.return_value = "> unfinished"
             with self.assertRaises(ValueError):

@@ -17,10 +17,10 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from test_direct import install_stubs
 
-from ringback.cli import share
-from ringback.http import authenticated, load_key
-from ringback.server import build_server
-from ringback.sessions import Sessions
+from agent_remote_mcp.cli import share
+from agent_remote_mcp.http import authenticated, load_key
+from agent_remote_mcp.server import build_server
+from agent_remote_mcp.sessions import Sessions
 
 READ = {
     "list_projects",
@@ -40,7 +40,7 @@ class KeyTests(unittest.TestCase):
             key = load_key()
             self.assertEqual(len(key), 64)
             self.assertEqual(key, load_key())
-            path = Path(home) / ".config/ringback-mcp/api-key"
+            path = Path(home) / ".config/agent-remote-mcp/api-key"
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             path.chmod(0o644)
             with self.assertRaises(ValueError):
@@ -59,7 +59,7 @@ class ShutdownTests(unittest.TestCase):
             command = [
                 sys.executable,
                 "-m",
-                "ringback.cli",
+                "agent_remote_mcp.cli",
                 "serve",
                 "--port",
                 str(port),
@@ -78,7 +78,7 @@ class ShutdownTests(unittest.TestCase):
                                 time.sleep(0.05)
                         else:
                             self.fail("Server did not start")
-                        key = (Path(home) / ".config/ringback-mcp/api-key").read_text().strip()
+                        key = (Path(home) / ".config/agent-remote-mcp/api-key").read_text().strip()
                         response = http.post(
                             url,
                             headers={
@@ -137,7 +137,7 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
         schema = None
         for adapter, agent in [(None, "claude"), ("cmux", "codex"), ("herdr", "agy")]:
             with self.subTest(adapter=adapter):
-                args = ["-m", "ringback.cli", "stdio", "--project", str(root)]
+                args = ["-m", "agent_remote_mcp.cli", "stdio", "--project", str(root)]
                 if adapter:
                     args.extend(["--adapter", adapter])
                 params = StdioServerParameters(command=sys.executable, args=args, env=env)
@@ -191,7 +191,7 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stdio_read_only_omits_controls(self):
         params = StdioServerParameters(
-            command=sys.executable, args=["-m", "ringback.cli", "stdio", "--read-only"]
+            command=sys.executable, args=["-m", "agent_remote_mcp.cli", "stdio", "--read-only"]
         )
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             await client.initialize()
@@ -243,7 +243,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                         await task
                         self.fail("HTTP server stopped before binding")
                     await asyncio.sleep(0.01)
-            with patch("ringback.cli.os.execlp") as launch:
+            with patch("agent_remote_mcp.cli.os.execlp") as launch:
                 await asyncio.to_thread(share, port)
                 self.assertIn("--http-host-header", launch.call_args.args)
                 self.assertIn(f"127.0.0.1:{port}", launch.call_args.args)
@@ -263,7 +263,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                     ClientSession(read, write) as client,
                 ):
                     info = await client.initialize()
-                    self.assertEqual(info.serverInfo.name, "Ringback")
+                    self.assertEqual(info.serverInfo.name, "Agent Remote MCP")
                     tools = (await client.list_tools()).tools
                     self.assertEqual({t.name for t in tools}, READ | WRITE)
                     for tool in tools:

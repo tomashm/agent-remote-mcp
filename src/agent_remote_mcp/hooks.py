@@ -22,12 +22,12 @@ MAX_AGE = 86400
 
 
 def directory() -> Path:
-    return Path.home() / ".cache/ringback-mcp"
+    return Path.home() / ".cache/agent-remote-mcp"
 
 
 def record(agent: Provider, data: dict) -> None:
     """Persist identifiers and paths only. Never copy the raw event or return instructions."""
-    if os.getenv("RINGBACK_MANAGED") or data.get("agent_id"):
+    if os.getenv("AGENT_REMOTE_MANAGED") or data.get("agent_id"):
         return
     if agent == "agy":
         uid = uuid(data.get("conversationId"))

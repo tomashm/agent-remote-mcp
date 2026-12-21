@@ -27,7 +27,7 @@ def get_project(roots: dict[str, Path], project: str) -> Path:
     if root is None:
         raise ValueError("Unknown project. Use list_projects first.")
     if not root.is_dir() or root.resolve() != root:
-        raise ValueError("The project directory moved. Restart Ringback.")
+        raise ValueError("The project directory moved. Restart Agent Remote MCP.")
     return root
 
 

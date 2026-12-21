@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ringback import projects
+from agent_remote_mcp import projects
 
 
 class SourceTests(unittest.TestCase):

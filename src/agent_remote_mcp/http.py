@@ -13,7 +13,7 @@ ORIGINS = ["https://claude.ai", "https://chatgpt.com"]
 
 
 def load_key() -> str:
-    directory = Path.home() / ".config/ringback-mcp"
+    directory = Path.home() / ".config/agent-remote-mcp"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = directory / "api-key"
     try:
@@ -26,7 +26,7 @@ def load_key() -> str:
             ) from None
         key = path.read_text().strip()
         if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
-            raise ValueError(f"Invalid Ringback key at {path}.") from None
+            raise ValueError(f"Invalid Agent Remote MCP key at {path}.") from None
     else:
         key = secrets.token_hex(32)
         with os.fdopen(fd, "w") as stream:
@@ -54,7 +54,7 @@ def authenticated(app: ASGIApp, key: str) -> ASGIApp:
                 and secrets.compare_digest(auth[0].encode(), f"Bearer {key}".encode())
             )
             if not valid:
-                challenge = {"WWW-Authenticate": 'Bearer realm="Ringback"'}
+                challenge = {"WWW-Authenticate": 'Bearer realm="Agent Remote MCP"'}
                 await Response(status_code=401, headers=challenge)(scope, receive, send)
                 return
         await app(scope, receive, send)

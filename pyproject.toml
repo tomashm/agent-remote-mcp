@@ -1,5 +1,5 @@
 [project]
-name = "ringback-mcp"
+name = "agent-remote-mcp"
 version = "0.1.0"
 description = "Control Claude Code, Codex and agy over MCP with optional cmux and Herdr adapters."
 readme = "README.md"
@@ -13,18 +13,15 @@ dependencies = [
 ]
 
 [project.scripts]
-ringback = "ringback.cli:main"
+agent-remote = "agent_remote_mcp.cli:main"
 
 [project.urls]
-Repository = "https://github.com/tomashm/ringback-mcp"
-Issues = "https://github.com/tomashm/ringback-mcp/issues"
+Repository = "https://github.com/tomashm/agent-remote-mcp"
+Issues = "https://github.com/tomashm/agent-remote-mcp/issues"
 
 [build-system]
 requires = ["uv_build>=0.10,<0.12"]
 build-backend = "uv_build"
-
-[tool.uv.build-backend]
-module-name = "ringback"
 
 [dependency-groups]
 dev = ["httpx>=0.28", "ruff", "ty"]

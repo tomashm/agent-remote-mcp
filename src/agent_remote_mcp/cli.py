@@ -49,9 +49,9 @@ def share(port: int) -> None:
         response = conn.getresponse()
         if (
             response.status != 401
-            or response.getheader("WWW-Authenticate") != 'Bearer realm="Ringback"'
+            or response.getheader("WWW-Authenticate") != 'Bearer realm="Agent Remote MCP"'
         ):
-            raise ValueError("Refusing to expose a port without Ringback authentication.")
+            raise ValueError("Refusing to expose a port without Agent Remote MCP authentication.")
     finally:
         conn.close()
     print(
@@ -71,7 +71,7 @@ def share(port: int) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="ringback", description=__doc__)
+    parser = argparse.ArgumentParser(prog="agent-remote", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("key", help="Print the private HTTP API key for the connector")
     hook = commands.add_parser("hook", help="Record a native lifecycle event from stdin")
@@ -157,7 +157,9 @@ def main() -> None:
             return
         key = load_key()
         print(
-            f"Ringback listening on http://127.0.0.1:{args.port}/mcp", file=sys.stderr, flush=True
+            f"Agent Remote MCP listening on http://127.0.0.1:{args.port}/mcp",
+            file=sys.stderr,
+            flush=True,
         )
         print(
             "Native CLI with terminal adapter", args.adapter or "off", file=sys.stderr, flush=True
@@ -174,7 +176,7 @@ def main() -> None:
             limit_concurrency=20,
         )
     except (OSError, ValueError) as exc:
-        parser.exit(1, f"ringback: {exc}\n")
+        parser.exit(1, f"agent-remote: {exc}\n")
     finally:
         if backend is not None:
             backend.direct.close()

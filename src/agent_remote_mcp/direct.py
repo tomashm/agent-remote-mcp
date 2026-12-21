@@ -125,7 +125,7 @@ class Direct:
 
     def _find(self, session_id: str) -> Job:
         if session_id not in self.jobs:
-            raise ValueError("No session with this ID in the current Ringback process.")
+            raise ValueError("No session with this ID in the current Agent Remote MCP process.")
         return self.jobs[session_id]
 
     def list_sessions(self, previews: bool) -> list[dict]:
@@ -158,7 +158,7 @@ class Direct:
             if not k.startswith(("GIT_", "CMUX_", "HERDR_"))
             and k not in {"CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID"}
         }
-        env["RINGBACK_MANAGED"] = "1"
+        env["AGENT_REMOTE_MANAGED"] = "1"
         try:
             process = subprocess.Popen(
                 args,

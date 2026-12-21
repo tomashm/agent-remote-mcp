@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ringback.backend import Agent
-from ringback.direct import Direct
+from agent_remote_mcp.backend import Agent
+from agent_remote_mcp.direct import Direct
 
 AGENTS: tuple[Agent, ...] = ("claude", "codex", "agy")
 # Each fixture accepts one CLI protocol. The only executable on PATH is a fixture.
@@ -21,7 +21,7 @@ uid = "00000000-0000-4000-8000-000000000001"
 if agent == "claude" and args == ["agents", "--json"]:
     print("[]")
     sys.exit(0)
-assert os.environ.get("RINGBACK_MANAGED") == "1"
+assert os.environ.get("AGENT_REMOTE_MANAGED") == "1"
 assert not any(k.startswith(("GIT_", "HERDR_", "CMUX_")) for k in os.environ)
 assert Path.cwd() == Path(os.environ["PROJECT"])
 prompt = sys.stdin.read()

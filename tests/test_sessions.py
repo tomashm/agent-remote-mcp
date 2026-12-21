@@ -8,10 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from ringback import herdr, hooks
-from ringback.backend import Live, Terminal
-from ringback.cli import live_projects
-from ringback.sessions import Sessions, claude_sessions, discover
+from agent_remote_mcp import herdr, hooks
+from agent_remote_mcp.backend import Live, Terminal
+from agent_remote_mcp.cli import live_projects
+from agent_remote_mcp.sessions import Sessions, claude_sessions, discover
 
 
 class ExistingTests(unittest.TestCase):
@@ -41,8 +41,8 @@ class ExistingTests(unittest.TestCase):
     def test_default_does_not_probe_terminals_even_inside_a_mux(self):
         with (
             patch.dict(os.environ, {"CMUX_SURFACE_ID": "x", "HERDR_ENV": "1"}),
-            patch("ringback.cmux.discover") as cmux,
-            patch("ringback.herdr.discover") as herdr_list,
+            patch("agent_remote_mcp.cmux.discover") as cmux,
+            patch("agent_remote_mcp.herdr.discover") as herdr_list,
         ):
             self.assertEqual(discover(None), ([], []))
             cmux.assert_not_called()
@@ -74,8 +74,8 @@ class ExistingTests(unittest.TestCase):
         )
         hub = Sessions(self.roots)
         with (
-            patch("ringback.sessions.shutil.which", return_value="/fixture/claude"),
-            patch("ringback.sessions.run", return_value=json.dumps(raw)) as invoke,
+            patch("agent_remote_mcp.sessions.shutil.which", return_value="/fixture/claude"),
+            patch("agent_remote_mcp.sessions.run", return_value=json.dumps(raw)) as invoke,
         ):
             (row,) = claude_sessions()
             invoke.assert_called_once_with("claude", "agents", "--json")
@@ -97,12 +97,16 @@ class ExistingTests(unittest.TestCase):
         term = replace(native, terminal=self.term, loaded=False)
         hub = Sessions(self.roots, "cmux")
         with (
-            patch("ringback.codex.discover", return_value=[native]),
-            patch("ringback.cmux.discover", return_value=[term]) as cmux,
-            patch("ringback.cmux.input_state", return_value={"agent": True}),
-            patch("ringback.codex.message", side_effect=ValueError("unconfirmed")) as native_send,
-            patch("ringback.cmux.message") as fallback,
-            patch("ringback.codex.interrupt", return_value={"interrupt_requested": True}) as stop,
+            patch("agent_remote_mcp.codex.discover", return_value=[native]),
+            patch("agent_remote_mcp.cmux.discover", return_value=[term]) as cmux,
+            patch("agent_remote_mcp.cmux.input_state", return_value={"agent": True}),
+            patch(
+                "agent_remote_mcp.codex.message", side_effect=ValueError("unconfirmed")
+            ) as native_send,
+            patch("agent_remote_mcp.cmux.message") as fallback,
+            patch(
+                "agent_remote_mcp.codex.interrupt", return_value={"interrupt_requested": True}
+            ) as stop,
         ):
             rows, _ = hub.list_sessions(False)
             self.assertEqual(len(rows), 1)
@@ -130,9 +134,9 @@ class ExistingTests(unittest.TestCase):
             return {}
 
         with (
-            patch("ringback.sessions.claude_sessions", return_value=[self.native]),
-            patch("ringback.herdr.command", side_effect=command) as call,
-            patch("ringback.herdr.run", return_value="working") as read,
+            patch("agent_remote_mcp.sessions.claude_sessions", return_value=[self.native]),
+            patch("agent_remote_mcp.herdr.command", side_effect=command) as call,
+            patch("agent_remote_mcp.herdr.run", return_value="working") as read,
         ):
             rows, _ = hub.list_sessions(True)
             self.assertEqual(len(rows), 1)
@@ -156,7 +160,7 @@ class ExistingTests(unittest.TestCase):
                 "agent_session_id": self.uid,
                 "agent_status": status,
             }
-            with patch("ringback.herdr.command", return_value={"agents": [row]}) as call:
+            with patch("agent_remote_mcp.herdr.command", return_value={"agents": [row]}) as call:
                 (session,) = herdr.discover()
                 self.assertEqual(session.agent, "agy")
                 self.assertEqual(session.can_send, status in ("done", "idle"))
@@ -174,8 +178,8 @@ class ExistingTests(unittest.TestCase):
 
     def test_offline_adapter_leaves_native_sessions_available(self):
         with (
-            patch("ringback.sessions.claude_sessions", return_value=[self.native]),
-            patch("ringback.herdr.discover", side_effect=ValueError("private info")),
+            patch("agent_remote_mcp.sessions.claude_sessions", return_value=[self.native]),
+            patch("agent_remote_mcp.herdr.discover", side_effect=ValueError("private info")),
         ):
             sessions, warnings = discover("herdr")
             self.assertEqual(sessions, [self.native])
@@ -187,7 +191,7 @@ class ExistingTests(unittest.TestCase):
             replace(self.native, cwd=self.root / ".git"),
             replace(self.native, uid=str(uuid4()), cwd=self.home),
         ]
-        with patch("ringback.cli.discover", return_value=(rows, [])):
+        with patch("agent_remote_mcp.cli.discover", return_value=(rows, [])):
             self.assertEqual(live_projects(None), [self.root])
 
     def test_passive_hooks_expire_and_never_store_prompt_text_or_grant_control(self):
@@ -215,7 +219,7 @@ class ExistingTests(unittest.TestCase):
             "hookEventName": "Stop",
             "transcriptPath": None,
         }
-        with patch.dict(os.environ, {"RINGBACK_MANAGED": "1"}):
+        with patch.dict(os.environ, {"AGENT_REMOTE_MANAGED": "1"}):
             hooks.record("agy", agy)
         self.assertEqual(hooks.discover(), [])
         hooks.record("agy", agy)

@@ -25,7 +25,7 @@ class Client:
         self.connection = connection
         self.ids = count(1)
         self.deadline = monotonic() + 5
-        self.call("initialize", clientInfo={"name": "ringback", "version": "0.1.0"})
+        self.call("initialize", clientInfo={"name": "agent-remote", "version": "0.1.0"})
         connection.send(json.dumps({"method": "initialized"}))
 
     def call(self, method: str, **params: object) -> dict:

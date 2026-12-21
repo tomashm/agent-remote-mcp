@@ -9,8 +9,8 @@ from uuid import uuid4
 
 from websockets.sync.server import unix_serve
 
-from ringback import codex
-from ringback.sessions import Sessions
+from agent_remote_mcp import codex
+from agent_remote_mcp.sessions import Sessions
 
 
 class AppServerTests(unittest.TestCase):
@@ -21,7 +21,7 @@ class AppServerTests(unittest.TestCase):
         self.enterContext(
             patch.dict(os.environ, {"CODEX_HOME": str(self.root), "HOME": str(self.root)})
         )
-        self.enterContext(patch("ringback.sessions.claude_sessions", return_value=[]))
+        self.enterContext(patch("agent_remote_mcp.sessions.claude_sessions", return_value=[]))
         self.uid = str(uuid4())
         self.thread = {
             "id": self.uid,
@@ -73,7 +73,7 @@ class AppServerTests(unittest.TestCase):
         self.assertEqual(rows[0]["latest"]["text"], "hello")
         self.assertTrue(rows[0]["can_interrupt"])
         self.assertEqual(len(self.hub.read(sid, 3, False, None)["replies"]), 1)
-        with patch("ringback.codex.run") as cli:
+        with patch("agent_remote_mcp.codex.run") as cli:
             self.hub.send(sid, "--safe")
             cli.assert_called_once_with(
                 "codex",

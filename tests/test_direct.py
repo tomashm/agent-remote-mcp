@@ -1,16 +1,17 @@
+import json
 import os
 import sys
 import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from agent_remote_mcp.backend import Agent
 from agent_remote_mcp.config import load_spawn_args
-from agent_remote_mcp.direct import Direct
+from agent_remote_mcp.direct import Direct, result
 
 AGENTS: tuple[Agent, ...] = ("claude", "codex", "agy")
 # Each fixture accepts one CLI protocol. The only executable on PATH is a fixture.
@@ -116,6 +117,15 @@ class NativeTests(unittest.TestCase):
                 self.assertFalse((self.root / "bad").exists())
                 with self.assertRaises(ValueError):
                     self.cli.interrupt(sid)
+
+    def test_claude_event_array_returns_only_the_final_result(self):
+        event = {"type": "result", "session_id": "sample-id", "result": "done", "is_error": False}
+        internal = {"type": "assistant", "session_id": "other", "result": "internal"}
+        stream = BytesIO(json.dumps([internal, event, {"type": "rate_limit_event"}]).encode())
+        self.assertEqual(result("claude", stream), ("sample-id", "done"))
+        for events in ([], [internal], [event, {**event, "is_error": True}]):
+            with self.subTest(events=events), self.assertRaises(ValueError):
+                result("claude", BytesIO(json.dumps(events).encode()))
 
     def test_spawn_settings_are_optional_private_and_per_agent(self):
         self.assertEqual(load_spawn_args(), {})

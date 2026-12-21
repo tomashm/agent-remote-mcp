@@ -43,7 +43,13 @@ def result(agent: Agent, stream: IO[bytes]) -> tuple[str, str]:
     conversation = answer = None
     if agent == "claude":
         data = json.load(stream)
-        if not data.get("is_error"):
+        # Claude's verbose JSON includes the full event list, including tool output.
+        if isinstance(data, list):
+            data = next(
+                (e for e in reversed(data) if isinstance(e, dict) and e.get("type") == "result"),
+                None,
+            )
+        if isinstance(data, dict) and not data.get("is_error"):
             conversation, answer = data.get("session_id"), data.get("result")
     else:
         for line in stream:

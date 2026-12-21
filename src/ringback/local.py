@@ -1,0 +1,50 @@
+"""Commands run on the Mac. Never forward a command line from an MCP client."""
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+
+def run(
+    *args: str,
+    cwd: Path | None = None,
+    stdin: str = "",
+    ok: tuple[int, ...] = (0,),
+) -> str:
+    # Select the repository by its working directory even when started by a Git hook.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        result = subprocess.run(
+            args,
+            cwd=cwd,
+            input=stdin.encode(),
+            capture_output=True,
+            timeout=15,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{args[0]} timed out. Check the session before retrying.") from None
+    except OSError:
+        raise ValueError(
+            f"Cannot start {args[0]}. Check the local installation and directory."
+        ) from None
+    if result.returncode not in ok:
+        raise ValueError(f"{args[0]} {args[1]} failed. Check the Mac before retrying.")
+    return result.stdout.decode(errors="replace")
+
+
+def cmux(*args: str) -> dict[str, Any]:
+    try:
+        data = json.loads(run("cmux", *args))
+    except ValueError as exc:
+        raise ValueError("Cannot read cmux. Check that cmux is running and accessible.") from exc
+    if not isinstance(data, dict) or "error" in data:
+        raise ValueError("Unexpected cmux response.")
+    return data
+
+
+def rpc(method: str, **params: object) -> dict[str, Any]:
+    return cmux("rpc", method, json.dumps(params))

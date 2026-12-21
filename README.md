@@ -230,4 +230,4 @@ uv build
 
 Tests use CLI stand-ins, local sockets and temporary projects. They require no model credentials.
 
-Inspired by [@jantomec](https://github.com/jantomec)’s work on voice control for Claude Code. You start the conversation in your MCP client. The server has no microphone, transcription service or outbound calling.
+Inspired by [earlier work on voice control for Claude Code](https://github.com/jantomec). You start the conversation in your MCP client. The server has no microphone, transcription service or outbound calling.

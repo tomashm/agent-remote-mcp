@@ -2,8 +2,10 @@ import asyncio
 import os
 import secrets
 import socket
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -43,6 +45,76 @@ class KeyTests(unittest.TestCase):
             path.chmod(0o644)
             with self.assertRaises(ValueError):
                 load_key()
+
+
+class ShutdownTests(unittest.TestCase):
+    def test_sigterm_reaps_active_cli(self):
+        with tempfile.TemporaryDirectory() as home, socket.socket() as sock:
+            root = Path(home).resolve() / "sample"
+            root.mkdir()
+            env = {**install_stubs(root), "HOME": home}
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            sock.close()
+            command = [
+                sys.executable,
+                "-m",
+                "ringback.cli",
+                "serve",
+                "--port",
+                str(port),
+                "--project",
+                str(root),
+            ]
+            with subprocess.Popen(command, env=env, stderr=subprocess.DEVNULL) as server:
+                try:
+                    url = f"http://127.0.0.1:{port}/mcp"
+                    with httpx.Client(trust_env=False) as http:
+                        for _ in range(120):
+                            try:
+                                if http.get(url).status_code == 401:
+                                    break
+                            except httpx.ConnectError:
+                                time.sleep(0.05)
+                        else:
+                            self.fail("Server did not start")
+                        key = (Path(home) / ".config/ringback-mcp/api-key").read_text().strip()
+                        response = http.post(
+                            url,
+                            headers={
+                                "x-api-key": key,
+                                "accept": "application/json, text/event-stream",
+                            },
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "spawn_agent",
+                                    "arguments": {
+                                        "agent": "claude",
+                                        "task": "busy",
+                                        "project": root.name,
+                                    },
+                                },
+                            },
+                        )
+                        self.assertEqual(
+                            response.json()["result"]["structuredContent"]["state"], "working"
+                        )
+                    pid_file = root / "fixture.pid"
+                    for _ in range(100):
+                        if pid_file.exists() and pid_file.stat().st_size:
+                            break
+                        time.sleep(0.02)
+                    pid = int(pid_file.read_text())
+                    server.terminate()
+                    self.assertEqual(server.wait(timeout=6), 0)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                finally:
+                    if server.poll() is None:
+                        server.kill()
 
 
 class LocalClientTests(unittest.IsolatedAsyncioTestCase):

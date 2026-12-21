@@ -37,6 +37,7 @@ if agent == "codex":
 assert args == base or args == base + [flag, uid], args
 answer = ("continued " if args != base else "first ") + prompt
 if prompt == "busy":
+    Path("fixture.pid").write_text(str(os.getpid()))
     time.sleep(30)
 if prompt == "bad":
     print("malformed private data")
@@ -151,6 +152,8 @@ class NativeTests(unittest.TestCase):
         self.cli.close()
         self.assertIsNotNone(process.poll())
         self.assertFalse(self.cli.owns(sid))
+        with self.assertRaises(ValueError):
+            self.cli.spawn(self.root, "claude", "during shutdown")
 
     def test_replies_and_previews_are_bounded(self):
         sid = self.cli.spawn(self.root, "codex", "first")["id"]

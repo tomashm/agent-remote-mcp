@@ -131,7 +131,7 @@ class Sessions:
                 {s.uid for s, _ in live.values() if s.agent == "claude" and not s.transcript}
             )
         for session, root in live.values():
-            row = session.summary(root)
+            row = describe(session, root)
             if previews:
                 if session.agent == "claude" and not session.transcript:
                     session = replace(session, transcript=logs.get(session.uid))
@@ -150,7 +150,7 @@ class Sessions:
         if self.direct.owns(session_id):
             return self.direct.read(session_id, count, screen, message_id)
         session, root = self.resolve(session_id)
-        result = session.summary(root)
+        result = describe(session, root)
         if session.agent == "claude" and not session.transcript:
             path = transcripts.claude_logs({session.uid}).get(session.uid)
             session = replace(session, transcript=path)
@@ -190,6 +190,13 @@ class Sessions:
         if session.terminal and session.terminal.adapter == "cmux":
             return cmux.interrupt(session)
         return herdr.interrupt(session)
+
+
+def describe(session: Live, root: Path) -> dict:
+    row = session.summary(root)
+    if session.terminal and session.terminal.adapter == "cmux":
+        cmux.capabilities(session, row)
+    return row
 
 
 def recent(session: Live, count: int, chars: int) -> list[dict]:

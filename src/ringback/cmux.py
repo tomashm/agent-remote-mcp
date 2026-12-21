@@ -101,6 +101,30 @@ def input_state(session: Live) -> dict:
     return info
 
 
+def capabilities(session: Live, summary: dict) -> None:
+    """A registered process can outlive the agent in the foreground."""
+    try:
+        info = input_state(session)
+    except ValueError:
+        info = {}
+    if not info.get("agent"):
+        summary["has_screen"] = False
+        if not session.loaded:
+            summary.update(can_send=False, can_interrupt=False)
+        return
+    if info.get("waiting_on_human") or info.get("lifecycle") == "needsInput":
+        summary.update(state="needs_input", can_send=False, can_interrupt=False)
+    elif not session.loaded and (
+        info.get("lifecycle") != "running"
+        or info.get("blocks_typing")
+        or (
+            info.get("state") != "empty"
+            and not (session.agent == "agy" and info.get("state") == "unknown")
+        )
+    ):
+        summary["can_interrupt"] = False
+
+
 def agy_prompt_empty(viewport: str) -> bool:
     prompts = re.findall(r"^[ \t]*>(.*)$", viewport, re.MULTILINE)
     if not prompts:

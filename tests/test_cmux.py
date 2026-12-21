@@ -253,6 +253,25 @@ class AgentTests(unittest.TestCase):
             cmux.interrupt(self.session)
             cmd.assert_called_once_with("cmux", "send-key", "--surface", SURFACE, "escape")
 
+    def test_unconfirmed_foreground_and_human_prompts_remove_controls(self):
+        with (
+            patch("ringback.cmux.discover", return_value=[self.session]),
+            patch("ringback.cmux.rpc") as rpc,
+            patch("ringback.cmux.run") as command,
+        ):
+            for condition in [{"agent": False}, {"waiting_on_human": True}]:
+                rpc.return_value = {**INPUT, **condition}
+                row = self.hub.list_sessions(False)[0][0]
+                self.assertFalse(row["can_send"] or row["can_interrupt"])
+                detail = self.hub.read(row["id"], 2, False, None)
+                if condition.get("waiting_on_human"):
+                    self.assertEqual(detail["state"], "needs_input")
+                else:
+                    self.assertFalse(detail["has_screen"])
+                with self.assertRaises(ValueError):
+                    self.hub.send(row["id"], "test")
+            command.assert_not_called()
+
     def test_agy_unknown_state_requires_a_recognized_empty_prompt(self):
         agy = replace(self.session, agent="agy")
         with (

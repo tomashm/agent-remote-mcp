@@ -121,6 +121,7 @@ class Direct:
         self.roots = roots
         self.jobs: dict[str, Job] = {}
         self.lock = threading.Lock()
+        self.closed = False
 
     def _find(self, session_id: str) -> Job:
         if session_id not in self.jobs:
@@ -211,6 +212,8 @@ class Direct:
 
     def spawn(self, root: Path, agent: Agent, task: str) -> dict:
         with self.lock:
+            if self.closed:
+                raise ValueError("The server is shutting down.")
             job = Job(agent, root, " ".join(task.split())[:80])
             self._start(job, task)
             self.jobs[job.id] = job
@@ -239,6 +242,7 @@ class Direct:
 
     def close(self) -> None:
         with self.lock:
+            self.closed = True
             for job in self.jobs.values():
                 if job.process:
                     stop(job.process)

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import sys
 from collections import Counter
 from http.client import HTTPConnection
@@ -16,6 +17,11 @@ from .projects import projects
 from .sessions import Sessions, discover
 
 DEFAULT_PORT = 8377
+
+
+def terminate(signum: int, frame: object) -> None:
+    # Uvicorn replays termination signals after shutdown. Unwind the CLI's cleanup block.
+    raise SystemExit(0)
 
 
 def live_projects(adapter: Adapter | None) -> list[Path]:
@@ -143,6 +149,8 @@ def main() -> None:
         from .http import authenticated
         from .server import build_server
 
+        signal.signal(signal.SIGTERM, terminate)
+        signal.signal(signal.SIGHUP, terminate)
         server = build_server(backend, read_only=args.read_only)
         if args.command == "stdio":
             server.run(transport="stdio")

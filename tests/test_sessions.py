@@ -99,6 +99,7 @@ class ExistingTests(unittest.TestCase):
         with (
             patch("ringback.codex.discover", return_value=[native]),
             patch("ringback.cmux.discover", return_value=[term]) as cmux,
+            patch("ringback.cmux.input_state", return_value={"agent": True}),
             patch("ringback.codex.message", side_effect=ValueError("unconfirmed")) as native_send,
             patch("ringback.cmux.message") as fallback,
             patch("ringback.codex.interrupt", return_value={"interrupt_requested": True}) as stop,

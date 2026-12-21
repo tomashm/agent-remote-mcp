@@ -1,20 +1,20 @@
 """Run coding agents through MCP with or without a terminal multiplexer."""
 
 import argparse
+import asyncio
 import json
-import os
 import shutil
 import signal
 import sys
 from collections import Counter
-from http.client import HTTPConnection
 from pathlib import Path
 
 from . import hooks
 from .backend import Adapter
-from .http import load_key
+from .http import Access, load_key
 from .projects import projects
 from .sessions import Sessions, discover
+from .sharing import authority, serve_online, share, vpn_address
 
 DEFAULT_PORT = 8377
 
@@ -41,49 +41,53 @@ def live_projects(adapter: Adapter | None) -> list[Path]:
     return sorted(paths)
 
 
-def share(port: int) -> None:
-    target = f"127.0.0.1:{port}"
-    conn = HTTPConnection("127.0.0.1", port, timeout=3)
-    try:
-        conn.request("GET", "/mcp")
-        response = conn.getresponse()
-        if (
-            response.status != 401
-            or response.getheader("WWW-Authenticate") != 'Bearer realm="Agent Remote MCP"'
-        ):
-            raise ValueError("Refusing to expose a port without Agent Remote MCP authentication.")
-    finally:
-        conn.close()
-    print(
-        "Use the generated HTTPS URL with /mcp appended. Stop the tunnel with Ctrl-C.", flush=True
+def http_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--port", type=int, default=DEFAULT_PORT, help="MCP port (default %(default)s)."
     )
-    os.execlp(
-        "cloudflared",
-        "cloudflared",
-        "tunnel",
-        "--config",
-        str(Path(__file__).with_name("quick-tunnel.yml")),
-        "--url",
-        f"http://{target}",
-        "--http-host-header",
-        target,
+    command.add_argument(
+        "--tunnel-token-file",
+        type=Path,
+        metavar="FILE",
+        help="Use a named Cloudflare Tunnel with this token file instead of a temporary URL.",
+    )
+
+
+def permissions(command: argparse.ArgumentParser) -> None:
+    group = command.add_mutually_exclusive_group()
+    group.add_argument(
+        "--read-only",
+        dest="access",
+        action="store_const",
+        const=Access.READ,
+        help="Use inspection tools only (default for remote access).",
+    )
+    group.add_argument(
+        "--allow-control",
+        dest="access",
+        action="store_const",
+        const=Access.CONTROL,
+        help="Use the separate control key to send, interrupt and launch agents.",
     )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="agent-remote", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("key", help="Print the private HTTP API key for the connector")
+    key = commands.add_parser("key", help="Print the private HTTP API key for the selected access")
+    permissions(key)
+    key.add_argument("--rotate", action="store_true", help="Revoke this key and print a new one.")
     hook = commands.add_parser("hook", help="Record a native lifecycle event from stdin")
     hook.add_argument("agent", choices=["agy", "codex"])
     tunnel = commands.add_parser(
-        "share", help="Expose a running server through a temporary public Cloudflare URL"
+        "share", help="Share an existing local server through Cloudflare Tunnel"
     )
-    tunnel.add_argument("--port", type=int, default=DEFAULT_PORT)
+    http_options(tunnel)
+    permissions(tunnel)
     for name, help_text in (
         ("doctor", "Check programs and count live agents without sending messages"),
         ("stdio", "Run a local MCP server over stdin and stdout"),
-        ("serve", "Run authenticated Streamable HTTP on localhost"),
+        ("serve", "Serve MCP locally, online via Cloudflare or on a private VPN IP"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument(
@@ -103,13 +107,28 @@ def main() -> None:
             action="store_true",
             help="Add projects with active CLI or terminal sessions under ~/projects at startup",
         )
-        if name != "doctor":
+        if name == "stdio":
             command.add_argument("--read-only", action="store_true", help="Omit all control tools")
         if name == "serve":
-            command.add_argument("--port", type=int, default=DEFAULT_PORT)
+            http_options(command)
+            permissions(command)
+            access = command.add_mutually_exclusive_group()
+            access.add_argument(
+                "--online",
+                action="store_true",
+                help="Start a public Cloudflare Tunnel. The HTTPS URL is temporary by default.",
+            )
+            access.add_argument(
+                "--vpn",
+                metavar="IP|tailscale",
+                help="Bind only to a private VPN address (Nebula, WireGuard, etc.) or use tailscale for automatic detection.",
+            )
     args = parser.parse_args()
     if hasattr(args, "port") and not 1 <= args.port <= 65535:
         parser.error("Specify a port between 1 and 65535.")
+
+    if args.command == "serve" and args.tunnel_token_file and not args.online:
+        parser.error("--tunnel-token-file requires --online when starting the server.")
 
     backend = None
     try:
@@ -117,10 +136,13 @@ def main() -> None:
             hooks.record(args.agent, json.load(sys.stdin))
             return
         if args.command == "key":
-            print(load_key(), end="\n" if sys.stdout.isatty() else "")
+            value = load_key(args.access or Access.LOCAL, rotate=args.rotate)
+            print(value, end="\n" if sys.stdout.isatty() else "")
             return
+        signal.signal(signal.SIGTERM, terminate)
+        signal.signal(signal.SIGHUP, terminate)
         if args.command == "share":
-            share(args.port)
+            asyncio.run(share(args.port, args.tunnel_token_file, args.access or Access.READ))
             return
         paths = args.project + (live_projects(args.adapter) if args.live else [])
         if args.live and not paths:
@@ -136,6 +158,8 @@ def main() -> None:
                 tools.append("agent-msg")
             for tool in tools:
                 print(tool, shutil.which(tool) or "unavailable")
+            for tool in ("cloudflared", "tailscale"):
+                print(tool, shutil.which(tool) or "unavailable", "(optional)")
             print("Projects", ", ".join(roots))
             rows, warnings = backend.list_sessions(False)
             print("Sessions", dict(Counter(s["agent"] for s in rows)))
@@ -149,15 +173,21 @@ def main() -> None:
         from .http import authenticated
         from .server import build_server
 
-        signal.signal(signal.SIGTERM, terminate)
-        signal.signal(signal.SIGHUP, terminate)
-        server = build_server(backend, read_only=args.read_only)
         if args.command == "stdio":
-            server.run(transport="stdio")
+            build_server(backend, read_only=args.read_only).run(transport="stdio")
             return
-        key = load_key()
+        host = vpn_address(args.vpn) if args.vpn is not None else "127.0.0.1"
+        address = authority(host, args.port)
+        remote = args.online or args.vpn is not None
+        mode = args.access or (Access.READ if remote else Access.LOCAL)
+        server = build_server(
+            backend,
+            read_only=mode is Access.READ,
+            vpn_host=address if args.vpn is not None else None,
+        )
+        app = authenticated(server.streamable_http_app(), mode)
         print(
-            f"Agent Remote MCP listening on http://127.0.0.1:{args.port}/mcp",
+            f"Starting Agent Remote MCP at http://{address}/mcp",
             file=sys.stderr,
             flush=True,
         )
@@ -165,9 +195,15 @@ def main() -> None:
             "Native CLI with terminal adapter", args.adapter or "off", file=sys.stderr, flush=True
         )
         print("Projects", ", ".join(roots), file=sys.stderr, flush=True)
-        uvicorn.run(
-            authenticated(server.streamable_http_app(), key),
-            host="127.0.0.1",
+        flag = "" if mode is Access.LOCAL else f" --{mode.value}"
+        copy = " | pbcopy" if sys.platform == "darwin" else ""
+        print(
+            f"Access {mode.value}. Get the API key with agent-remote key{flag}{copy}",
+            file=sys.stderr,
+        )
+        config = uvicorn.Config(
+            app,
+            host=host,
             port=args.port,
             proxy_headers=False,
             access_log=False,
@@ -175,6 +211,13 @@ def main() -> None:
             ws="none",
             limit_concurrency=20,
         )
+        http = uvicorn.Server(config)
+        if args.online:
+            asyncio.run(serve_online(http, args.port, args.tunnel_token_file, mode))
+        else:
+            http.run()
+    except KeyboardInterrupt:
+        return
     except (OSError, ValueError) as exc:
         parser.exit(1, f"agent-remote: {exc}\n")
     finally:

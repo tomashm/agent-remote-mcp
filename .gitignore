@@ -4,4 +4,8 @@
 __pycache__/
 dist/
 .env*
+*.token
+api-key
+read-only-key
+allow-control-key
 .DS_Store

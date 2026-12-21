@@ -1,2 +1,0 @@
-# Keep the temporary URL independent of the user's named tunnels.
-no-autoupdate: true

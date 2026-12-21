@@ -18,6 +18,8 @@ class SourceTests(unittest.TestCase):
         (self.root / ".env").write_text("sensitive")
         (self.root / "private.pem").write_text("sensitive")
         (self.root / "credentials.json").write_text("sensitive")
+        for name in ("api-key", "read-only-key", "allow-control-key", "cloudflare.token"):
+            (self.root / name).write_text("sensitive")
         (self.root / "image.bin").write_bytes(b"\0hello")
         (self.root / "shortcut").symlink_to(self.root / ".env")
         self.git("add", ".")
@@ -54,6 +56,10 @@ class SourceTests(unittest.TestCase):
             "/etc/hosts",
             ".git/config",
             "credentials.json",
+            "api-key",
+            "read-only-key",
+            "allow-control-key",
+            "cloudflare.token",
             "private.pem",
             "shortcut",
             "image.bin",

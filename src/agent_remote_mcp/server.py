@@ -73,7 +73,9 @@ class Receipt(BaseModel):
     message_id: str | None = None
 
 
-def build_server(backend: Sessions, *, read_only: bool = False) -> FastMCP:
+def build_server(
+    backend: Sessions, *, read_only: bool = False, vpn_host: str | None = None
+) -> FastMCP:
     roots = backend.roots
     server = FastMCP(
         "Agent Remote MCP",
@@ -83,7 +85,7 @@ def build_server(backend: Sessions, *, read_only: bool = False) -> FastMCP:
         max_request_body_size=65536,
         log_level="WARNING",
         transport_security=TransportSecuritySettings(
-            allowed_hosts=["127.0.0.1:*", "localhost:*"],
+            allowed_hosts=[vpn_host] if vpn_host else ["127.0.0.1:*", "localhost:*"],
             allowed_origins=ORIGINS,
         ),
     )

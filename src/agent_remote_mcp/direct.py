@@ -155,7 +155,7 @@ class Direct:
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("GIT_", "CMUX_", "HERDR_"))
+            if not k.startswith(("GIT_", "CMUX_", "HERDR_", "TUNNEL_"))
             and k not in {"CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID"}
         }
         env["AGENT_REMOTE_MANAGED"] = "1"

@@ -1,0 +1,2 @@
+# Keep the connector independent of other tunnels configured on this machine.
+no-autoupdate: true

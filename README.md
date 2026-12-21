@@ -8,21 +8,27 @@ Talk to Claude Code, Codex and [agy](https://antigravity.google/docs/cli/headles
 >
 > Start Claude Code in the same checkout to review the failing test.
 
-Agent Remote MCP runs the native CLIs. Add cmux or Herdr to reach interactive sessions already open in those terminals. The same ten MCP tools work with any configuration.
+Agent Remote MCP runs the native CLIs. Add cmux or Herdr to reach interactive sessions already open in those terminals. All three use the same seven inspection tools and three optional control tools.
 
-## Start locally
+## Install
 
 Use macOS or Linux, Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) and the agent CLIs you want. Sign in to each CLI locally. Run these commands from a project you trust.
 
 ```sh
 uv tool install --python 3.13 git+https://github.com/tomashm/agent-remote-mcp.git
 agent-remote doctor
-agent-remote serve
 ```
 
-`agent-remote serve` listens only on this computer at `http://127.0.0.1:8377/mcp`. HTTP requests require an API key. Ctrl-C stops the server and its active CLI turns.
+## Choose a connection
 
-For [Claude on iPhone](#claude-voice-on-iphone), keep the server running and use `agent-remote share` in a second terminal to get a temporary public HTTPS URL. No VPN is required. A private VPN between the computer and phone alone won't work because [Anthropic makes the connection](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+| Client | Command |
+| --- | --- |
+| [Claude on iPhone](#claude-voice-on-iphone) or another hosted client | `agent-remote serve --online` |
+| Client on this computer | `agent-remote serve` |
+| Client on your [Tailscale](#private-vpn) network | `agent-remote serve --vpn tailscale` |
+| Client on [Nebula or another VPN](#private-vpn) | `agent-remote serve --vpn 192.168.100.23` using this computer's VPN IP |
+
+Plain `serve` listens only at `http://127.0.0.1:8377/mcp`. Online mode adds a public Cloudflare Tunnel to that local server. VPN mode binds only to the selected IP. Every HTTP request needs the [key for the selected access level](#access-and-privacy). Remote connections start read-only. Use `--port` to change the local port. Ctrl-C stops the server, its active CLI turns and any tunnel it started.
 
 An MCP client on this computer can also start the server directly over stdio. This option needs no tunnel or API key.
 
@@ -51,7 +57,8 @@ Run one configuration. The default stays native even inside a terminal multiplex
 
 - `--project /path/to/repo` selects a directory. Repeat for more projects. Names must be unique. The default is the current directory.
 - `--live` adds projects with active sessions under `~/projects` at startup. The server uses the nearest Git root or the exact directory outside Git. Hook reports alone never add a project.
-- `--read-only` exposes the seven inspection tools. Start here when connecting a new client.
+- `--read-only` exposes seven inspection tools. This is the default for `--online` and `--vpn`. Session replies, code and terminal output can still contain secrets.
+- `--allow-control` enables sending, interrupting and launching agents over HTTP with a separate key. Keep the project list small.
 
 ### How control works
 
@@ -69,20 +76,37 @@ cmux uses `agent-msg` when available and falls back to `cmux agent message` when
 
 ## Claude voice on iPhone
 
-[Claude voice mode](https://support.claude.com/en/articles/11101966-use-voice-mode) can use connected tools. For a personal web connector, [Anthropic needs HTTPS on port 443](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp). The tunnel handles that public port. The MCP server stays on loopback.
+[Claude voice mode](https://support.claude.com/en/articles/11101966-use-voice-mode) can use connected tools. [Anthropic connects from its cloud over HTTPS on port 443](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp). Putting your iPhone and computer on the same VPN does not give Anthropic access.
 
-1. Start `agent-remote serve --read-only` in the project. For interactive sessions add `--adapter cmux` or `--adapter herdr`.
-2. For a temporary test, install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) and run `agent-remote share` in a second terminal. This creates a public [Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) to the authenticated server. Append `/mcp` to the printed HTTPS URL.
-3. In Claude on the web, [add a personal custom connector](https://claude.com/docs/connectors/custom/add-unlisted) named Agent Remote MCP with that URL. Choose API key and send it as `X-API-Key`. On a Mac, copy the key with `agent-remote key | pbcopy`. If your dialog only offers request headers, enter that header there. Keep the key out of URLs and chats.
-4. Enable Agent Remote MCP in a chat on the same Claude account on iOS. Tap the waveform and ask which projects it sees. To delegate work, restart the server without `--read-only` and refresh the connector's tools.
+1. Install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) on the computer. Run `agent-remote serve --online` in your project. Add `--adapter cmux` or `--adapter herdr` for interactive sessions.
+2. Copy the printed public URL, including `/mcp`. The default [Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) needs no account or domain. It gets a new address each time. Wait for `Ready` before connecting. The CLI checks for an authentication challenge over HTTPS without sending your key. It shuts the Quick Tunnel down if the check fails after retries.
+3. In Claude on the web, [add a personal custom connector](https://claude.com/docs/connectors/custom/add-unlisted) named Agent Remote MCP with that URL. Choose API key and send it as `X-API-Key`. On a Mac, copy the key with `agent-remote key --read-only | pbcopy`. If the dialog only offers request headers, enter that header there. Keep keys out of URLs and chats.
+4. Enable the connector in a chat on the same Claude account on iOS. Tap the waveform and ask which projects it sees. To delegate work, restart with `--online --allow-control`. Copy the control key with `agent-remote key --allow-control | pbcopy`, update the key and URL in Claude and refresh the tools.
 
-Ctrl-C in the tunnel terminal closes the public route. Its URL changes each time.
-
-For a stable URL, use a named Cloudflare Tunnel or [Tailscale Funnel](https://tailscale.com/docs/use-cases/application-testing/share-local-dev-server-with-internet) with a reverse proxy. Forward HTTPS on port 443 to `127.0.0.1:8377`, set the upstream Host header to `127.0.0.1:8377` and preserve the API key header. The server uses Streamable HTTP with JSON responses.
-
-[Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) and Nebula provide private network access. They work for a client that connects directly through that network. Anthropic's cloud service is outside it.
+To share an existing `agent-remote serve --read-only` server, run `agent-remote share` in another terminal. For control, specify `--allow-control` on both commands. `share` refuses a plain local server or a permissions mismatch. Ctrl-C in the second terminal closes only the tunnel.
 
 [OpenAI lists custom MCP connections as web-only](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt). Use Claude for this custom connector on iPhone.
+
+### Stable Cloudflare URL
+
+For repeat use, [create a dedicated, remotely managed Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/). Add a published application route for your hostname, for example `mcp.example.com`. Set the service to `http://127.0.0.1:8377` and [HTTP Host Header](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#httphostheader) to `127.0.0.1:8377`. Change both ports if you use `--port`.
+
+Save only the tunnel token in a private file outside your projects. Use [cloudflared 2025.4.0 or later](https://developers.cloudflare.com/tunnel/reference/run-parameters/#token-file).
+
+```sh
+chmod 600 ~/.config/agent-remote-mcp/cloudflare.token
+agent-remote serve --online --tunnel-token-file ~/.config/agent-remote-mcp/cloudflare.token
+```
+
+Use `https://mcp.example.com/mcp` with your own hostname in Claude. Give the tunnel token only to `cloudflared`. Claude uses the Agent Remote API key. The same `--tunnel-token-file` option works with `agent-remote share`.
+
+For a long-lived endpoint, protect the entire hostname with [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/). Create a Service Auth policy restricted to one [service token](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/), enable Protect with Access on the tunnel and keep the MCP key. This requires separate configuration in Cloudflare. The client must send `CF-Access-Client-Id` and `CF-Access-Client-Secret` alongside `X-API-Key`. [Claude restricts custom header names](https://claude.com/docs/connectors/custom/add-unlisted#authenticate-with-request-headers). If Claude rejects them, configure [single-header authentication](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/#authenticate-with-a-single-header) in Access and use `X-Auth-Token` for the service token.
+
+### Private VPN
+
+Use this for a client that makes its own HTTP requests over an existing encrypted VPN. `--vpn tailscale` looks up this computer's IPv4 address with [`tailscale ip -4`](https://tailscale.com/docs/reference/tailscale-cli). For [Nebula](https://nebula.defined.net/docs/config/tun/), WireGuard or another VPN, pass the actual interface address, for example `--vpn 192.168.100.23`. Connect to the printed URL with the API key.
+
+The server accepts a private IPv4, shared CGNAT or IPv6 ULA address. It cannot tell a LAN address from a VPN address. Restrict access to trusted peers in the VPN or host firewall. VPN mode never starts a public tunnel.
 
 ## MCP tools
 
@@ -98,7 +122,17 @@ For a stable URL, use a named Cloudflare Tunnel or [Tailscale Funnel](https://ta
 
 ## Access and privacy
 
-The key in `~/.config/agent-remote-mcp/api-key` grants every enabled HTTP tool. Send `X-API-Key` or `Authorization: Bearer <key>`. Anyone with the key and a route to this server can use those tools. Keep confirmation enabled for control tools. Use a personal connector because an organization can share a connector's credentials.
+The server generates a separate random 256-bit key per access level in `~/.config/agent-remote-mcp/` with file permissions `0600`. At startup it prints the command to retrieve the right key. Configure the client to send exactly one header on every request, either `X-API-Key` or `Authorization: Bearer <key>`. A missing or incorrect key gets `401` before tool discovery.
+
+| Server mode | Key command | Access |
+| --- | --- | --- |
+| Plain local `serve` | `agent-remote key` | All ten tools on loopback only |
+| `--read-only`, including the remote default | `agent-remote key --read-only` | Seven inspection tools |
+| `--allow-control` | `agent-remote key --allow-control` | All ten tools |
+
+Anyone with the matching key and a route to the server can use its tools. Keys persist across restarts and apply to all servers at the same access level under your OS account. Use a personal connector and keep confirmation enabled for control tools. On macOS, append `| pbcopy` to keep secrets out of terminal history.
+
+To revoke a key, add `--rotate` to the matching key command. For example, `agent-remote key --read-only --rotate | pbcopy` replaces the inspection key. Existing clients lose access on their next request. Update the connector with the new key. Rotation leaves in-progress work running.
 
 The project list limits session selection, direct source reads and launch directories. Agents retain their own permissions and can change files or incur usage. The server never grants approvals. A headless CLI may deny an action that requires approval. Interactive approvals stay in the terminal.
 

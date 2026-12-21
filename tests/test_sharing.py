@@ -1,0 +1,424 @@
+import asyncio
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import chdir, redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import uvicorn
+
+from agent_remote_mcp.cli import main
+from agent_remote_mcp.http import ACCESS_HEADER, CHALLENGE, Access, authenticated, load_key
+from agent_remote_mcp.server import build_server
+from agent_remote_mcp.sessions import Sessions
+from agent_remote_mcp.sharing import (
+    authority,
+    cloudflare_command,
+    share,
+    verify_public,
+    vpn_address,
+)
+
+
+class VpnTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"HOME": home}))
+
+    def test_serve_binds_only_the_selected_private_address(self):
+        with (
+            patch.object(
+                sys, "argv", ["agent-remote", "serve", "--vpn", "fd01::23", "--port", "8443"]
+            ),
+            patch("signal.signal"),
+            patch.object(uvicorn.Server, "run", autospec=True) as run,
+            redirect_stderr(StringIO()) as stderr,
+        ):
+            main()
+            config = run.call_args.args[0].config
+            self.assertEqual((config.host, config.port), ("fd01::23", 8443))
+            self.assertIn("http://[fd01::23]:8443/mcp", stderr.getvalue())
+            self.assertTrue(Access.READ.path.is_file())
+            self.assertFalse(Access.CONTROL.path.exists())
+
+    def test_explicit_private_ips_and_tailscale(self):
+        for address in ("10.5.0.1", "172.22.0.3", "192.168.101.2", "100.70.0.1", "fd01::23"):
+            self.assertEqual(vpn_address(address), address)
+        self.assertEqual(authority("fd01::23", 8443), "[fd01::23]:8443")
+        with patch("agent_remote_mcp.sharing.run", return_value="100.75.9.8\n") as cli:
+            self.assertEqual(vpn_address("tailscale"), "100.75.9.8")
+            cli.assert_called_once_with("tailscale", "ip", "-4")
+            for bad in ["", "203.0.113.5", "10.1.2.3\n10.1.2.4"]:
+                cli.return_value = bad
+                with self.assertRaises(ValueError):
+                    vpn_address("tailscale")
+
+    def test_broad_public_and_malformed_binds_are_rejected(self):
+        for address in (
+            "",
+            "localhost",
+            "0.0.0.0",
+            "::",
+            "127.0.0.1",
+            "::1",
+            "::ffff:10.0.0.1",
+            "fd00::1%en0",
+            "169.254.1.2",
+            "8.8.8.8",
+            "100.128.0.1",
+            "172.32.0.1",
+            "10.0.0.1:1234",
+            "10.0.0.1/24",
+            "fe80::1",
+            "example.test",
+        ):
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                vpn_address(address)
+
+    async def test_vpn_endpoint_requires_exact_host_and_authentication(self):
+        # Use a local socket for the transport. No real VPN or LAN listener is opened.
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        host = authority(vpn_address("10.6.2.3"), port)
+        mcp = build_server(Sessions({}), read_only=True, vpn_host=host)
+        app = authenticated(mcp.streamable_http_app(), Access.READ)
+        token = load_key(Access.READ)
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", ws="none"))
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(5):
+                while not server.started:
+                    if task.done():
+                        await task
+                        self.fail("The test server exited during startup")
+                    await asyncio.sleep(0.01)
+            async with httpx.AsyncClient(trust_env=False) as http:
+                for current, key, expected in [
+                    (host, "", 401),
+                    (host, token, 200),
+                    ("example.com", token, 421),
+                    ("127.0.0.1:8377", token, 421),
+                    (host + "0", token, 421),
+                ]:
+                    result = await http.post(
+                        f"http://127.0.0.1:{port}/mcp",
+                        headers={
+                            "host": current,
+                            "x-api-key": key,
+                            "accept": "application/json, text/event-stream",
+                        },
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    )
+                    self.assertEqual(result.status_code, expected)
+        finally:
+            server.should_exit = True
+            await task
+
+
+# A local cloudflared stand-in. Record the invocation, report a URL and wait for termination.
+TUNNEL = r"""
+import json, os, signal, sys
+from pathlib import Path
+
+def stopped(*args):
+    Path("stopped").touch()
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM,stopped)
+assert not any(key.startswith("TUNNEL_") for key in os.environ)
+Path("args").write_text(json.dumps(sys.argv[1:]))
+print("private tunnel log",file=sys.stderr)
+if os.getenv("FAIL"):
+    sys.exit(7)
+if "--token-file" in sys.argv:
+    print("INF Registered tunnel connection",file=sys.stderr,flush=True)
+else:
+    print("INF |  https://example-test.trycloudflare.com  |",file=sys.stderr,flush=True)
+    if os.getenv("REGISTER"):
+        print("INF Registered tunnel connection",file=sys.stderr,flush=True)
+Path("ready").touch()
+signal.pause()
+"""
+
+
+class SharingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.project = self.home / "project"
+        self.project.mkdir()
+        self.stub = self.home / "cloudflared"
+        self.stub.write_text(f"#!{sys.executable}\n" + TUNNEL)
+        self.stub.chmod(0o700)
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": str(self.home),
+            "TUNNEL_TOKEN": "unexpected-secret",
+        }
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            self.port = listener.getsockname()[1]
+        self.token = self.home / "token"
+        self.token.write_text("named-test-credential")
+        self.token.chmod(0o600)
+
+    def cli(self, command, *options):
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "agent_remote_mcp.cli",
+                command,
+                "--port",
+                str(self.port),
+                *options,
+            ],
+            env=self.env,
+            cwd=self.project,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
+        self.addCleanup(self.stop, process)
+        return process
+
+    def stop(self, process):
+        if process.poll() is None:
+            process.terminate()
+        try:
+            output, _ = process.communicate(timeout=7)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            self.fail("Server did not stop")
+        return output
+
+    def ready(self, process, access=Access.READ):
+        with httpx.Client(trust_env=False, timeout=2) as client:
+            for _ in range(150):
+                if process.poll() is not None:
+                    self.fail(self.stop(process))
+                if (self.project / "ready").exists():
+                    url = f"http://127.0.0.1:{self.port}/mcp"
+                    self.assertEqual(client.get(url).status_code, 401)
+                    key = (
+                        (self.home / ".config/agent-remote-mcp" / access.path.name)
+                        .read_text()
+                        .strip()
+                    )
+                    result = client.post(
+                        url,
+                        headers={
+                            "x-api-key": key,
+                            "accept": "application/json, text/event-stream",
+                        },
+                        json={"jsonrpc": "2.0", "method": "tools/list", "id": 1},
+                    )
+                    self.assertEqual(result.headers["cache-control"], "no-store")
+                    self.assertEqual(
+                        len(result.json()["result"]["tools"]), 7 if access is Access.READ else 10
+                    )
+                    return json.loads((self.project / "args").read_text())
+                time.sleep(0.03)
+        self.fail("Tunnel did not start")
+
+    def local_server(self, *flags):
+        server = self.cli("serve", *flags)
+        with httpx.Client(trust_env=False, timeout=2) as client:
+            for _ in range(150):
+                if server.poll() is not None:
+                    self.fail(self.stop(server))
+                try:
+                    response = client.get(f"http://127.0.0.1:{self.port}/mcp")
+                except httpx.ConnectError:
+                    time.sleep(0.03)
+                    continue
+                self.assertEqual(response.status_code, 401)
+                self.assertFalse((self.project / "args").exists())
+                return server
+        self.fail("Local server did not start")
+
+    def test_stopping_share_leaves_existing_server_running(self):
+        server = self.local_server("--read-only")
+        tunnel = self.cli("share")
+        self.ready(tunnel)
+        output = self.stop(tunnel)
+        self.assertEqual(tunnel.returncode, 0, output)
+        self.assertNotIn("Traceback", output)
+        self.assertTrue((self.project / "stopped").exists())
+        self.assertIsNone(server.poll())
+
+    def test_local_only_server_cannot_be_shared(self):
+        self.local_server()
+        for flags in [(), ("--allow-control",)]:
+            tunnel = self.cli("share", *flags)
+            output = tunnel.communicate(timeout=7)[0]
+            self.assertNotEqual(tunnel.returncode, 0)
+            self.assertIn("Refusing", output)
+            self.assertFalse((self.project / "args").exists())
+
+    def test_sharing_control_requires_explicit_permission_on_both_commands(self):
+        self.local_server("--allow-control")
+        denied = self.cli("share")
+        self.assertIn("Refusing", denied.communicate(timeout=7)[0])
+        self.assertFalse((self.project / "args").exists())
+        tunnel = self.cli("share", "--allow-control")
+        self.ready(tunnel, Access.CONTROL)
+
+    def test_online_control_requires_its_own_key(self):
+        process = self.cli("serve", "--online", "--allow-control")
+        self.ready(process, Access.CONTROL)
+        output = self.stop(process)
+        self.assertIn("agent-remote key --allow-control", output)
+        directory = self.home / ".config/agent-remote-mcp"
+        self.assertNotIn((directory / "allow-control-key").read_text().strip(), output)
+        self.assertFalse((directory / "read-only-key").exists())
+        self.assertFalse((directory / "api-key").exists())
+
+    def test_readiness_probe_is_anonymous_and_waits_for_authentication(self):
+        with (
+            patch("agent_remote_mcp.sharing.HTTPSConnection") as conn,
+            patch("asyncio.sleep"),
+            redirect_stdout(StringIO()) as out,
+        ):
+            response = conn.return_value.getresponse.return_value
+            response.status = 401
+            response.getheader.side_effect = {
+                "WWW-Authenticate": CHALLENGE,
+                ACCESS_HEADER: "read-only",
+            }.get
+            conn.return_value.request.side_effect = [OSError(), None]
+            asyncio.run(verify_public("sample.trycloudflare.com", Access.READ))
+            self.assertIn("Ready.", out.getvalue())
+            self.assertEqual(conn.return_value.request.call_count, 2)
+            conn.return_value.request.assert_called_with("GET", "/mcp")
+
+    def test_public_probe_stops_tunnel_if_anonymous_access_succeeds(self):
+        self.local_server("--read-only")
+        with (
+            chdir(self.project),
+            patch.dict(os.environ, {**self.env, "REGISTER": "1"}),
+            patch("agent_remote_mcp.sharing.HTTPSConnection") as conn,
+            patch("asyncio.sleep"),
+            redirect_stdout(StringIO()),
+            redirect_stderr(StringIO()),
+        ):
+            conn.return_value.getresponse.return_value.status = 200
+            with self.assertRaisesRegex(ValueError, "anonymous"):
+                asyncio.run(asyncio.wait_for(share(self.port), timeout=6))
+            self.assertEqual(conn.return_value.request.call_count, 1)
+            self.assertTrue((self.project / "stopped").is_file())
+
+    def test_standalone_share_closes_when_server_disappears(self):
+        server = self.local_server("--read-only")
+        tunnel = self.cli("share", "--tunnel-token-file", str(self.token))
+        self.ready(tunnel)
+        self.stop(server)
+        output = tunnel.communicate(timeout=8)[0]
+        self.assertNotEqual(tunnel.returncode, 0)
+        self.assertIn("No local MCP server", output)
+        self.assertTrue((self.project / "stopped").exists())
+
+    def test_missing_cloudflared_reports_an_error(self):
+        self.stub.unlink()
+        process = self.cli("serve", "--online", "--read-only")
+        output = process.communicate(timeout=7)[0]
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("Install cloudflared", output)
+        self.assertNotIn("Traceback", output)
+
+    def test_online_defaults_to_cloudflare_and_cleans_up(self):
+        process = self.cli("serve", "--online")
+        args = self.ready(process)
+        host = f"127.0.0.1:{self.port}"
+        self.assertEqual(args[0:2], ["tunnel", "--config"])
+        self.assertTrue(Path(args[2]).is_file())
+        self.assertEqual(args[3:], ["--url", "http://" + host, "--http-host-header", host])
+        process.send_signal(signal.SIGINT)
+        output = process.communicate(timeout=7)[0]
+        self.assertEqual(process.returncode, 0, output)
+        self.assertIn("https://example-test.trycloudflare.com/mcp", output)
+        self.assertNotIn("private tunnel log", output)
+        self.assertIn("agent-remote key --read-only", output)
+        key = (self.home / ".config/agent-remote-mcp/read-only-key").read_text().strip()
+        self.assertNotIn(key, output)
+        self.assertTrue((self.project / "stopped").exists())
+
+    def test_named_tunnel_uses_private_file_and_follows_server_shutdown(self):
+        process = self.cli(
+            "serve", "--online", "--read-only", "--tunnel-token-file", str(self.token)
+        )
+        args = self.ready(process)
+        self.assertEqual(args[3:], ["run", "--token-file", str(self.token)])
+        output = self.stop(process)
+        self.assertEqual(process.returncode, 0, output)
+        self.assertNotIn("named-test-credential", str(args) + output)
+        self.assertNotIn("unexpected-secret", output)
+        self.assertNotIn("trycloudflare.com", output)
+        self.assertTrue((self.project / "stopped").exists())
+
+    def test_invalid_modes_never_start_tunnel(self):
+        for flags in [
+            ("--online", "--read-only", "--allow-control"),
+            ("--vpn", "tailscale", "--online"),
+            ("--vpn", ""),
+            ("--vpn", "0.0.0.0"),
+            ("--tunnel-token-file", str(self.token)),
+            ("--vpn", "tailscale"),
+        ]:
+            with self.subTest(flags=flags):
+                process = self.cli("serve", *flags)
+                output = process.communicate(timeout=6)[0]
+                self.assertNotEqual(process.returncode, 0, output)
+                self.assertFalse((self.project / "args").exists())
+
+    def test_failed_start_never_attaches_to_occupied_port(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", self.port))
+            listener.listen()
+            process = self.cli("serve", "--online")
+            output = process.communicate(timeout=6)[0]
+            self.assertNotEqual(process.returncode, 0, output)
+            self.assertFalse((self.project / "args").exists())
+
+    def test_tunnel_failure_stops_online_mode(self):
+        self.env["FAIL"] = "1"
+        process = self.cli("serve", "--online")
+        output = process.communicate(timeout=8)[0]
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("cloudflared stopped (exit 7)", output)
+        self.assertNotIn("private tunnel log", output)
+        self.assertNotIn("Traceback", output)
+
+    def test_publicly_readable_or_symlinked_token_is_rejected(self):
+        self.token.chmod(0o644)
+        with self.assertRaises(ValueError):
+            cloudflare_command(self.port, self.token)
+        self.token.chmod(0o600)
+        link = self.home / "other"
+        link.symlink_to(self.token)
+        with self.assertRaises(ValueError):
+            cloudflare_command(self.port, link)
+
+    def test_preflight_rejects_unprotected_service(self):
+        with (
+            patch("agent_remote_mcp.sharing.HTTPConnection") as conn,
+            patch("asyncio.create_subprocess_exec") as launch,
+        ):
+            conn.return_value.getresponse.return_value.status = 200
+            with self.assertRaisesRegex(ValueError, "Refusing"):
+                asyncio.run(share(self.port))
+            launch.assert_not_called()

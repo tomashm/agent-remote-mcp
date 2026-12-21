@@ -7,8 +7,18 @@ from pathlib import Path
 from .local import run
 
 MAX_BYTES = 1_048_576
-PRIVATE = {"id_rsa", "id_ed25519", "credentials", "secrets", "secret", "keychain"}
-KEY_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".keystore")
+PRIVATE = {
+    "id_rsa",
+    "id_ed25519",
+    "credentials",
+    "secrets",
+    "secret",
+    "keychain",
+    "api-key",
+    "read-only-key",
+    "allow-control-key",
+}
+KEY_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".keystore", ".token")
 
 
 def projects(directories: list[Path]) -> dict[str, Path]:

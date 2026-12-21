@@ -17,10 +17,10 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from test_direct import install_stubs
 
-from agent_remote_mcp.cli import share
-from agent_remote_mcp.http import authenticated, load_key
+from agent_remote_mcp.http import Access, authenticated, load_key
 from agent_remote_mcp.server import build_server
 from agent_remote_mcp.sessions import Sessions
+from agent_remote_mcp.sharing import check_local
 
 READ = {
     "list_projects",
@@ -35,6 +35,16 @@ WRITE = {"send_message", "spawn_agent", "interrupt_session"}
 
 
 class KeyTests(unittest.TestCase):
+    def test_keys_are_distinct_and_can_rotate_independently(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            keys = {access: load_key(access) for access in Access}
+            self.assertEqual(len(set(keys.values())), 3)
+            self.assertNotEqual(keys[Access.READ], load_key(Access.READ, rotate=True))
+            self.assertEqual(keys[Access.CONTROL], load_key(Access.CONTROL))
+            self.assertEqual(keys[Access.LOCAL], load_key())
+            for access in Access:
+                self.assertEqual(access.path.stat().st_mode & 0o777, 0o600)
+
     def test_generated_key_is_private_and_reusable(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
             key = load_key()
@@ -204,9 +214,35 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
 
 class HttpTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.key = secrets.token_hex(32)
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"HOME": home}))
+        self.key = load_key(Access.CONTROL)
         mcp = build_server(Sessions({"sample": Path.cwd()}))
-        self.app = authenticated(mcp.streamable_http_app(), self.key)
+        self.app = authenticated(mcp.streamable_http_app(), Access.CONTROL)
+
+    async def test_control_server_denies_other_keys_and_revokes_immediately(self):
+        transport = httpx.ASGITransport(app=self.app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8377"
+        ) as client:
+
+            async def call(key):
+                return await client.post(
+                    "/mcp",
+                    headers={"Authorization": f"Bearer {key}", "Origin": "https://claude.ai"},
+                )
+
+            for other in (load_key(), load_key(Access.READ), secrets.token_hex(32)):
+                res = await call(other)
+                self.assertEqual(res.status_code, 401)
+                self.assertEqual(res.headers["cache-control"], "no-store")
+            new = load_key(Access.CONTROL, rotate=True)
+            self.assertEqual((await call(self.key)).status_code, 401)
+            Access.CONTROL.path.chmod(0o644)
+            self.assertEqual((await call(new)).status_code, 503)
+            Access.CONTROL.path.unlink()
+            self.assertEqual((await call(new)).status_code, 503)
+            self.assertFalse(Access.CONTROL.path.exists())
 
     async def test_header_boundaries(self):
         transport = httpx.ASGITransport(app=self.app)
@@ -243,10 +279,9 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                         await task
                         self.fail("HTTP server stopped before binding")
                     await asyncio.sleep(0.01)
-            with patch("agent_remote_mcp.cli.os.execlp") as launch:
-                await asyncio.to_thread(share, port)
-                self.assertIn("--http-host-header", launch.call_args.args)
-                self.assertIn(f"127.0.0.1:{port}", launch.call_args.args)
+            await asyncio.to_thread(check_local, port, Access.CONTROL)
+            with self.assertRaises(ValueError):
+                await asyncio.to_thread(check_local, port, Access.READ)
             async with httpx.AsyncClient(headers={"x-api-key": self.key}, trust_env=False) as http:
                 payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
                 headers = {"accept": "application/json, text/event-stream"}

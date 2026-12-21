@@ -24,6 +24,8 @@ from agent_remote_mcp.sharing import (
     authority,
     cloudflare_command,
     share,
+    share_named,
+    tunnel_ready,
     verify_public,
     vpn_address,
 )
@@ -143,6 +145,8 @@ if os.getenv("FAIL"):
     sys.exit(7)
 if "--token-file" in sys.argv:
     print("INF Registered tunnel connection",file=sys.stderr,flush=True)
+elif sys.argv[-1] == "run":
+    Path("config").write_text(Path(sys.argv[sys.argv.index("--config")+1]).read_text())
 else:
     print("INF |  https://example-test.trycloudflare.com  |",file=sys.stderr,flush=True)
     if os.getenv("REGISTER"):
@@ -392,6 +396,96 @@ class SharingTests(unittest.TestCase):
                 output = process.communicate(timeout=6)[0]
                 self.assertNotEqual(process.returncode, 0, output)
                 self.assertFalse((self.project / "args").exists())
+
+    def test_local_tunnel_restricts_host_path_and_origin(self):
+        self.local_server("--allow-control")
+        tunnel_id = "86904e90-e882-4267-8a14-614cb24779a7"
+        self.token.write_text(json.dumps({"TunnelID": tunnel_id, "TunnelSecret": "secret-value"}))
+        tunnel = self.cli(
+            "share",
+            "--allow-control",
+            "--tunnel-credentials",
+            str(self.token),
+            "--hostname",
+            "mcp.example.com",
+        )
+        args = self.ready(tunnel, Access.CONTROL)
+        self.assertEqual(args[-1], "run")
+        config = json.loads((self.project / "config").read_text())
+        self.assertEqual(config["tunnel"], tunnel_id)
+        self.assertEqual(config["credentials-file"], str(self.token))
+        self.assertTrue(config["metrics"].startswith("127.0.0.1:"))
+        host = f"127.0.0.1:{self.port}"
+        self.assertEqual(
+            config["ingress"],
+            [
+                {
+                    "hostname": "mcp.example.com",
+                    "path": "^/mcp$",
+                    "service": f"http://{host}",
+                    "originRequest": {"httpHostHeader": host},
+                },
+                {"service": "http_status:404"},
+            ],
+        )
+        output = self.stop(tunnel)
+        self.assertIn("https://mcp.example.com/mcp", output)
+        self.assertNotIn("secret-value", output + str(args) + str(config))
+        self.assertFalse(Path(args[2]).exists())
+
+    def test_local_tunnel_never_falls_back_to_quick_tunnel(self):
+        self.local_server("--read-only")
+        credentials = ("--tunnel-credentials", str(self.token))
+        for flags in [
+            credentials,
+            ("--hostname", "mcp.example.com"),
+            (*credentials, "--hostname", "*.example.com"),
+            (*credentials, "--hostname", "mcp.example.com/path"),
+            (*credentials, "--hostname", "mcp.example.com", "--tunnel-token-file", str(self.token)),
+            (*credentials, "--hostname", "mcp.example.com"),
+        ]:
+            with self.subTest(flags=flags):
+                tunnel = self.cli("share", *flags)
+                output = tunnel.communicate(timeout=6)[0]
+                self.assertNotEqual(tunnel.returncode, 0)
+                self.assertNotIn("named-test-credential", output)
+                self.assertFalse((self.project / "args").exists())
+
+    def test_readiness_uses_only_the_local_metrics_endpoint(self):
+        with patch("agent_remote_mcp.sharing.HTTPConnection") as conn:
+            response = conn.return_value.getresponse.return_value
+            response.status = 503
+            self.assertFalse(tunnel_ready(5001))
+            conn.assert_called_once_with("127.0.0.1", 5001, timeout=2)
+            conn.return_value.request.assert_called_once_with("GET", "/ready")
+            response.status = 200
+            self.assertTrue(tunnel_ready(5001))
+            conn.return_value.request.side_effect = TimeoutError()
+            self.assertFalse(tunnel_ready(5001))
+            self.assertEqual(conn.return_value.close.call_count, 3)
+
+    def test_unhealthy_tunnel_exits_after_consecutive_failures_and_leaves_origin_up(self):
+        server = self.local_server("--read-only")
+        self.token.write_text('{"TunnelID":"86904e90-e882-4267-8a14-614cb24779a7"}')
+        outcomes = [False] * 19 + [True] + [False] * 20
+        wait = asyncio.wait
+
+        async def short_wait(tasks, timeout):
+            return await wait(tasks, timeout=0.01)
+
+        with (
+            chdir(self.project),
+            patch.dict(os.environ, self.env),
+            patch("asyncio.wait", short_wait),
+            patch("agent_remote_mcp.sharing.tunnel_ready", side_effect=outcomes) as ready,
+            redirect_stdout(StringIO()),
+            redirect_stderr(StringIO()),
+        ):
+            with self.assertRaisesRegex(ValueError, "offline"):
+                asyncio.run(share_named(self.port, Access.READ, self.token, "mcp.example.com"))
+            self.assertEqual(ready.call_count, len(outcomes))
+            self.assertTrue((self.project / "stopped").exists())
+            self.assertIsNone(server.poll())
 
     def test_failed_start_never_attaches_to_occupied_port(self):
         with socket.socket() as listener:

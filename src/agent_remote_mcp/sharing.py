@@ -1,16 +1,20 @@
 """Explicit Cloudflare sharing and address selection for direct VPN clients."""
 
 import asyncio
+import json
 import os
 import re
+import socket
 import stat
 import sys
 from contextlib import suppress
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from ipaddress import ip_address, ip_network
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
+from uuid import UUID
 
 from . import SERVER_NAME
 from .http import ACCESS_HEADER, CHALLENGE, Access
@@ -103,30 +107,92 @@ async def verify_public(host: str, access: Access) -> None:
     raise ValueError("Could not verify public authentication. Check DNS and the tunnel connection.")
 
 
+def private_file(path: Path) -> Path:
+    path = path.expanduser().absolute()
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Use a private Cloudflare credentials file owned by you (mode 600).")
+    return path
+
+
 def cloudflare_command(port: int, token_file: Path | None) -> list[str]:
     config = Path(__file__).with_name("cloudflared.yml")
     args = ["cloudflared", "tunnel", "--config", str(config)]
     if token_file is not None:
-        path = token_file.expanduser()
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError("Use a private Cloudflare token file owned by you (mode 600).")
         # A remotely managed tunnel gets its origin and Host header from Cloudflare.
-        return [*args, "run", "--token-file", str(path.absolute())]
+        return [*args, "run", "--token-file", str(private_file(token_file))]
     target = authority("127.0.0.1", port)
     return [*args, "--url", f"http://{target}", "--http-host-header", target]
 
 
-async def relay_status(output: asyncio.StreamReader, named: bool, access: Access) -> None:
+def tunnel_ready(port: int) -> bool:
+    conn = HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("GET", "/ready")
+        return conn.getresponse().status == 200
+    except (OSError, HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+async def share_named(port: int, access: Access, credentials: Path, hostname: str) -> None:
+    """Use a locally managed tunnel, restricted to one hostname and the MCP path."""
+    if (
+        len(hostname) > 253
+        or "." not in hostname
+        or not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+            for part in hostname.split(".")
+        )
+    ):
+        raise ValueError("Specify a DNS hostname, for example mcp.example.com.")
+    path = private_file(credentials)
+    try:
+        tunnel_id = UUID(str(json.loads(path.read_bytes())["TunnelID"]))
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Expected a Cloudflare tunnel credentials JSON file.") from None
+    target = authority("127.0.0.1", port)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        metrics = sock.getsockname()[1]
+    config = {
+        "tunnel": str(tunnel_id),
+        "credentials-file": str(path),
+        "metrics": authority("127.0.0.1", metrics),
+        "no-autoupdate": True,
+        "ingress": [
+            {
+                "hostname": hostname,
+                "path": "^/mcp$",
+                "service": f"http://{target}",
+                "originRequest": {"httpHostHeader": target},
+            },
+            {"service": "http_status:404"},
+        ],
+    }
+    with NamedTemporaryFile(mode="w", suffix=".yml") as file:
+        json.dump(config, file)
+        file.flush()
+        command = ["cloudflared", "tunnel", "--config", file.name, "run"]
+        await run_tunnel(
+            port, access, command, named=True, watch_origin=True, metrics=metrics, hostname=hostname
+        )
+
+
+async def relay_status(
+    output: asyncio.StreamReader, named: bool, access: Access, host: str | None = None
+) -> None:
     """Show the connector address without forwarding potentially private tunnel logs."""
-    host = None
+    if host:
+        print(f"Public MCP URL https://{host}/mcp", flush=True)
     async for line in output:
         if not named and host is None and (match := QUICK_URL.search(line)):
             host = match[1].decode()
             print(f"Public MCP URL https://{host}/mcp", flush=True)
             print("Waiting for Cloudflare and public DNS. This can take a few minutes.", flush=True)
         if b"Registered tunnel connection" in line:
-            if named:
+            if named and not host:
                 print(
                     "Cloudflare connected. Append /mcp to your configured HTTPS hostname.\n"
                     "To add to Claude, replace YOUR-HOSTNAME and run this with Claude Code installed.\n"
@@ -155,7 +221,25 @@ async def share(
     *,
     watch_origin: bool = True,
 ) -> None:
-    command = cloudflare_command(port, token_file)
+    await run_tunnel(
+        port,
+        access,
+        cloudflare_command(port, token_file),
+        named=token_file is not None,
+        watch_origin=watch_origin,
+    )
+
+
+async def run_tunnel(
+    port: int,
+    access: Access,
+    command: list[str],
+    *,
+    named: bool,
+    watch_origin: bool,
+    metrics: int | None = None,
+    hostname: str | None = None,
+) -> None:
     await asyncio.to_thread(check_local, port, access)
     env = {k: v for k, v in os.environ.items() if not k.startswith("TUNNEL_")}
     try:
@@ -165,24 +249,30 @@ async def share(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
+            # Keep standalone shares in the supervisor's process group for cleanup.
+            start_new_session=not watch_origin,
         )
     except FileNotFoundError:
         raise ValueError("Install cloudflared to use Cloudflare Tunnel.") from None
 
     assert process.stdout is not None
-    logs = asyncio.create_task(relay_status(process.stdout, token_file is not None, access))
+    logs = asyncio.create_task(relay_status(process.stdout, named, access, hostname))
     try:
         print(
             "Starting a public Cloudflare Tunnel. Stop sharing with Ctrl-C.",
             file=sys.stderr,
             flush=True,
         )
+        failures = 0
         while watch_origin and not logs.done():
             done, _ = await asyncio.wait([logs], timeout=3)
             if not done:
                 # A separate share command must not keep publishing a recycled port.
                 await asyncio.to_thread(check_local, port, access)
+                if metrics is not None:
+                    failures = 0 if await asyncio.to_thread(tunnel_ready, metrics) else failures + 1
+                    if failures >= 20:
+                        raise ValueError("Tunnel offline for 20 checks. Restart the share command.")
         await logs
         code = await process.wait()
         if code:

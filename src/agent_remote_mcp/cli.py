@@ -14,7 +14,7 @@ from .backend import Adapter
 from .http import Access, load_key
 from .projects import projects
 from .sessions import Sessions, discover
-from .sharing import authority, serve_online, share, vpn_address
+from .sharing import authority, serve_online, share, share_named, vpn_address
 
 DEFAULT_PORT = 8377
 
@@ -84,6 +84,13 @@ def main() -> None:
     )
     http_options(tunnel)
     permissions(tunnel)
+    tunnel.add_argument(
+        "--tunnel-credentials",
+        type=Path,
+        metavar="JSON",
+        help="Use a locally managed Cloudflare Tunnel with --hostname.",
+    )
+    tunnel.add_argument("--hostname", help="Public DNS name for --tunnel-credentials.")
     for name, help_text in (
         ("doctor", "Check programs and count live agents without sending messages"),
         ("stdio", "Run a local MCP server over stdin and stdout"),
@@ -142,7 +149,15 @@ def main() -> None:
         signal.signal(signal.SIGTERM, terminate)
         signal.signal(signal.SIGHUP, terminate)
         if args.command == "share":
-            asyncio.run(share(args.port, args.tunnel_token_file, args.access or Access.READ))
+            mode = args.access or Access.READ
+            if args.tunnel_credentials is not None or args.hostname is not None:
+                if not args.tunnel_credentials or not args.hostname or args.tunnel_token_file:
+                    parser.error(
+                        "Use --tunnel-credentials and --hostname together without --tunnel-token-file."
+                    )
+                asyncio.run(share_named(args.port, mode, args.tunnel_credentials, args.hostname))
+            else:
+                asyncio.run(share(args.port, args.tunnel_token_file, mode))
             return
         paths = args.project + (live_projects(args.adapter) if args.live else [])
         if args.live and not paths:

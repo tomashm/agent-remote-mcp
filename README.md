@@ -91,7 +91,25 @@ To share an existing `agent-remote serve --read-only` server, run `agent-remote 
 
 ### Stable Cloudflare URL
 
-For repeat use, [create a dedicated, remotely managed Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/). Add a published application route for your hostname, for example `mcp.example.com`. Set the service to `http://127.0.0.1:8377` and [HTTP Host Header](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#httphostheader) to `127.0.0.1:8377`. Change both ports if you use `--port`.
+A [named tunnel](https://developers.cloudflare.com/tunnel/concepts/) keeps the same address across restarts. Use a dedicated hostname and choose where to manage the tunnel.
+
+#### Manage the tunnel locally
+
+[Create a named tunnel with cloudflared](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/create-local-tunnel/) and [route your hostname to it](https://developers.cloudflare.com/tunnel/concepts/routing/). Keep the generated credentials JSON outside your projects, readable only by your user. Replace the hostname and file path below.
+
+Run these commands in separate terminals. For control, replace `--read-only` with `--allow-control` on both. If you change the port, pass the same `--port` to both.
+
+```sh
+agent-remote serve --read-only
+agent-remote share --read-only --hostname mcp.example.com \
+  --tunnel-credentials ~/.cloudflared/YOUR-TUNNEL-ID.json
+```
+
+`share` routes only `/mcp` on that hostname to the local server. Other paths return `404`. Wait for the verified `Add to Claude` link. The tunnel credentials stay on your computer. Claude uses the Agent Remote API key.
+
+#### Manage the tunnel in the Cloudflare dashboard
+
+[Create a dedicated, remotely managed Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/). Add a published application route for your hostname, for example `mcp.example.com`. Set the service to `http://127.0.0.1:8377` and [HTTP Host Header](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#httphostheader) to `127.0.0.1:8377`. Change both ports if you use `--port`.
 
 Save only the tunnel token in a private file outside your projects. Use [cloudflared 2025.4.0 or later](https://developers.cloudflare.com/tunnel/reference/run-parameters/#token-file).
 
@@ -106,16 +124,11 @@ For a long-lived endpoint, protect the entire hostname with [Cloudflare Access](
 
 ### Sleep and wake
 
-The computer must be awake to answer requests. A [named tunnel](https://developers.cloudflare.com/tunnel/concepts/) keeps its address across restarts. Restarting a Quick Tunnel gives you a new URL and [Claude requires adding the connector again](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+The computer must be awake to answer requests. Restarting a Quick Tunnel gives you a new URL and [Claude requires adding the connector again](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
 
-To keep agent turns running through a tunnel restart, run these commands in separate terminals. For control, replace `--read-only` with `--allow-control` on both.
+For automatic recovery, use a [locally managed tunnel](#manage-the-tunnel-locally) and configure a supervisor such as macOS [launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) to restart the `share` command when it exits. Start `serve` separately so a tunnel restart leaves local agent turns running.
 
-```sh
-agent-remote serve --read-only
-agent-remote share --read-only --tunnel-token-file ~/.config/agent-remote-mcp/cloudflare.token
-```
-
-For automatic recovery, configure a supervisor such as macOS [launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) to run the share command and a periodic health check. After the network returns, allow time for [connection retries](https://developers.cloudflare.com/tunnel/troubleshooting/). If the tunnel’s [local `/ready` endpoint](https://developers.cloudflare.com/api/tooling/tunnels/ready/) keeps returning `503`, restart only the share command. A running process can have zero connections. Agent Remote MCP does not install a supervisor.
+`share --tunnel-credentials` checks the tunnel’s [local `/ready` endpoint](https://developers.cloudflare.com/api/tooling/tunnels/ready/) every three seconds. After 20 consecutive failed checks, it stops the tunnel and exits. Each new start verifies the local server’s authentication challenge and access level before sharing. Agent Remote MCP does not install a supervisor.
 
 ### Private VPN
 

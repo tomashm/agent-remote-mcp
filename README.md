@@ -102,9 +102,20 @@ agent-remote serve --online --tunnel-token-file ~/.config/agent-remote-mcp/cloud
 
 Use `https://mcp.example.com/mcp` with your own hostname in Claude. To [prefill the connector name with Claude Code](https://code.claude.com/docs/en/mcp#add-a-connector-from-your-terminal), run `claude mcp add --web "Agent Remote MCP" https://mcp.example.com/mcp` with that hostname. Give the tunnel token only to `cloudflared`. Claude uses the Agent Remote API key.
 
-The computer must be awake to answer requests. After wake, [cloudflared retries the connection](https://developers.cloudflare.com/tunnel/troubleshooting/). A [named tunnel](https://developers.cloudflare.com/tunnel/concepts/) keeps its address even if the process restarts. To keep local agent turns running through a tunnel failure, run `agent-remote serve --read-only` separately and supervise `agent-remote share --tunnel-token-file ~/.config/agent-remote-mcp/cloudflare.token` with a service manager such as macOS [launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html). For control, use `--allow-control` on both commands in place of read-only access.
-
 For a long-lived endpoint, protect the entire hostname with [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/). Create a Service Auth policy restricted to one [service token](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/), enable Protect with Access on the tunnel and keep the MCP key. This requires separate configuration in Cloudflare. The client must send `CF-Access-Client-Id` and `CF-Access-Client-Secret` alongside `X-API-Key`. [Claude restricts custom header names](https://claude.com/docs/connectors/custom/add-unlisted#authenticate-with-request-headers). If Claude rejects them, configure [single-header authentication](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/#authenticate-with-a-single-header) in Access and use `X-Auth-Token` for the service token.
+
+### Sleep and wake
+
+The computer must be awake to answer requests. A [named tunnel](https://developers.cloudflare.com/tunnel/concepts/) keeps its address across restarts. Restarting a Quick Tunnel gives you a new URL and [Claude requires adding the connector again](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+
+To keep agent turns running through a tunnel restart, run these commands in separate terminals. For control, replace `--read-only` with `--allow-control` on both.
+
+```sh
+agent-remote serve --read-only
+agent-remote share --read-only --tunnel-token-file ~/.config/agent-remote-mcp/cloudflare.token
+```
+
+For automatic recovery, configure a supervisor such as macOS [launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) to run the share command and a periodic health check. After the network returns, allow time for [connection retries](https://developers.cloudflare.com/tunnel/troubleshooting/). If the tunnel’s [local `/ready` endpoint](https://developers.cloudflare.com/api/tooling/tunnels/ready/) keeps returning `503`, restart only the share command. A running process can have zero connections. Agent Remote MCP does not install a supervisor.
 
 ### Private VPN
 

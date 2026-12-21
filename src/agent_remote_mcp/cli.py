@@ -138,6 +138,7 @@ def main() -> None:
         parser.error("--tunnel-token-file requires --online when starting the server.")
 
     backend = None
+    notifications = None
     try:
         if args.command == "hook":
             hooks.record(args.agent, json.load(sys.stdin))
@@ -186,20 +187,28 @@ def main() -> None:
         import uvicorn
 
         from .http import authenticated
+        from .notifications import Notifications, load_config
         from .server import build_server
 
         if args.command == "stdio":
-            build_server(backend, read_only=args.read_only).run(transport="stdio")
-            return
-        host = vpn_address(args.vpn) if args.vpn is not None else "127.0.0.1"
-        address = authority(host, args.port)
-        remote = args.online or args.vpn is not None
-        mode = args.access or (Access.READ if remote else Access.LOCAL)
+            mode = Access.READ if args.read_only else Access.LOCAL
+        else:
+            host = vpn_address(args.vpn) if args.vpn is not None else "127.0.0.1"
+            address = authority(host, args.port)
+            remote = args.online or args.vpn is not None
+            mode = args.access or (Access.READ if remote else Access.LOCAL)
+        if mode is not Access.READ and (settings := load_config()):
+            notifications = Notifications(backend, settings)
+            notifications.thread.start()
         server = build_server(
             backend,
             read_only=mode is Access.READ,
-            vpn_host=address if args.vpn is not None else None,
+            vpn_host=address if args.command == "serve" and args.vpn is not None else None,
+            notifications=notifications,
         )
+        if args.command == "stdio":
+            server.run(transport="stdio")
+            return
         app = authenticated(server.streamable_http_app(), mode)
         print(
             f"Starting {SERVER_NAME} at http://{address}/mcp",
@@ -236,6 +245,8 @@ def main() -> None:
     except (OSError, ValueError) as exc:
         parser.exit(1, f"agent-remote: {exc}\n")
     finally:
+        if notifications is not None:
+            notifications.close()
         if backend is not None:
             backend.direct.close()
 

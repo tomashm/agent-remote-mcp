@@ -8,7 +8,7 @@ Talk to Claude Code, Codex and [agy](https://antigravity.google/docs/cli/headles
 >
 > Start Claude Code in the same checkout to review the failing test.
 
-Agent Remote MCP runs the native CLIs. Add cmux or Herdr to reach interactive sessions already open in those terminals. All three use the same eight inspection tools and three optional control tools.
+Agent Remote MCP runs the native CLIs. Add cmux or Herdr to reach interactive sessions already open in those terminals. All three share the same inspection, control and optional notification tools.
 
 ## Install
 
@@ -148,10 +148,37 @@ The server accepts a private IPv4, shared CGNAT or IPv6 ULA address. It cannot t
 | `spawn_agent` | Start `claude`, `codex` or `agy` in a project. Use the returned `launch_id` as the session ID. |
 | `send_message` | Give one session a follow-up. Use the returned `message_id` with `wait_for_session` when available. |
 | `interrupt_session` | Request cancellation of a running turn. Check its subsequent state. |
+| `notify_when_done` | Request one [completion alert](#completion-notifications) by session ID or launch ID. Pass a `message_id` from `send_message` to follow a specific message. |
 
 For example, ask “Wait up to 30 seconds for Claude Code to answer and tell me if it needs a decision.” One call returns the usual `read_session` details with `previous_state`, `changed` and `timed_out`. A matching direct reply returns immediately, even if it arrived before the call. Without a message ID, the wait starts from the current replies and state. A timeout leaves the session running.
 
-All eight inspection tools declare `readOnlyHint: true` and `destructiveHint: false`. The [client controls approval](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities). Keep confirmation enabled for sending, launching and interrupting.
+All eight inspection tools declare `readOnlyHint: true` and `destructiveHint: false`. The [client controls approval](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities). Keep confirmation enabled for sending, launching, interrupting and requesting alerts.
+
+## Completion notifications
+
+Ask “Let me know when the API review finishes.” The server checks every three seconds and sends one alert when it sees a working session become idle, need input or fail. A matching direct reply also triggers a message-specific alert. An idle session must start work first. Watches stop when the server exits.
+
+Notifications are off by default. Create `~/.config/agent-remote-mcp/notifications.toml` outside your projects, set its permissions to `600` and restart the server. For [Pushover](https://pushover.net/api), use your user key and the API token for your application.
+
+```toml
+enabled = true
+notify_on_input = false
+
+[[notifiers]]
+type = "pushover"
+user_key = "YOUR_USER_KEY"
+app_token = "YOUR_APP_TOKEN"
+```
+
+Each `[[notifiers]]` entry receives the session title, state and up to 240 characters of the latest answer or error. This can include private data. Set `notify_on_input = true` to also alert when any allowed session needs input. Read-only servers ignore this file. Clients cannot change destinations.
+
+| Other `type` values | Settings |
+| --- | --- |
+| `ntfy` | Set `server_url` and `topic` for [JSON publishing](https://docs.ntfy.sh/publish/#publish-as-json). Use a protected topic and set `token` for bearer authentication. |
+| `webhook` | Set `url` and an optional bearer `token`. Receives JSON with `title` and `message`. |
+| `command` | Set `argv = ["/absolute/path/to/notify", "{title}"]`. Arguments and `stdin` accept `{title}` and `{message}`. Standard input defaults to `"{message}"`. |
+
+Use HTTPS for remote destinations. Commands run directly without a shell. Keep untrusted reply text on standard input and out of shell scripts and command lines.
 
 ## Access and privacy
 
@@ -159,9 +186,9 @@ The server generates a separate random 256-bit key per access level in `~/.confi
 
 | Server mode | Key command | Access |
 | --- | --- | --- |
-| Plain local `serve` | `agent-remote key` | All eleven tools on loopback only |
+| Plain local `serve` | `agent-remote key` | Eleven tools plus configured notifications on loopback only |
 | `--read-only`, including the remote default | `agent-remote key --read-only` | Eight inspection tools |
-| `--allow-control` | `agent-remote key --allow-control` | All eleven tools |
+| `--allow-control` | `agent-remote key --allow-control` | Eleven tools plus configured notifications |
 
 Anyone with the matching key and a route to the server can use its tools. Keys persist across restarts and apply to all servers at the same access level under your OS account. Use a personal connector and keep confirmation enabled for control tools. On macOS, append `| pbcopy` to keep secrets out of terminal history.
 

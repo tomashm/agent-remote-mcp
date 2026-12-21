@@ -8,4 +8,5 @@ dist/
 api-key
 read-only-key
 allow-control-key
+notifications.toml
 .DS_Store

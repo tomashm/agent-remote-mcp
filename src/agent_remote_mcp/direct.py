@@ -16,13 +16,15 @@ from .backend import Agent, State, timestamp
 from .projects import get_project
 
 
-def invocation(agent: Agent, conversation: str | None, text: str) -> tuple[list[str], bytes]:
+def invocation(
+    agent: Agent, conversation: str | None, text: str, extra_args: tuple[str, ...] = ()
+) -> tuple[list[str], bytes]:
     if agent == "claude":
         resume = ["--resume", conversation] if conversation else []
-        return ["claude", "-p", "--output-format", "json", *resume], text.encode()
+        return ["claude", "-p", "--output-format", "json", *extra_args, *resume], text.encode()
     if agent == "codex":
         resume = ["resume", conversation] if conversation else []
-        return ["codex", "exec", "--json", *resume, "-"], text.encode()
+        return ["codex", "exec", "--json", *extra_args, *resume, "-"], text.encode()
     resume = ["--conversation", conversation] if conversation else []
     prompt = json.dumps({"event": "user", "message": {"content": text}}) + "\n"
     return [
@@ -31,6 +33,7 @@ def invocation(agent: Agent, conversation: str | None, text: str) -> tuple[list[
         "stream-json",
         "--output-format",
         "stream-json",
+        *extra_args,
         *resume,
     ], prompt.encode()
 
@@ -119,6 +122,7 @@ class Direct:
 
     def __init__(self, roots: dict[str, Path]):
         self.roots = roots
+        self.spawn_args: dict[Agent, tuple[str, ...]] = {}
         self.jobs: dict[str, Job] = {}
         self.lock = threading.Lock()
         self.closed = False
@@ -151,7 +155,9 @@ class Direct:
             return {**job.summary(), "replies": list(job.replies)[-count:], "screen": None}
 
     def _start(self, job: Job, text: str) -> None:
-        args, payload = invocation(job.agent, job.conversation, text)
+        args, payload = invocation(
+            job.agent, job.conversation, text, self.spawn_args.get(job.agent, ())
+        )
         env = {
             k: v
             for k, v in os.environ.items()

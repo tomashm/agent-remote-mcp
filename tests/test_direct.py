@@ -3,10 +3,13 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from agent_remote_mcp.backend import Agent
+from agent_remote_mcp.config import load_spawn_args
 from agent_remote_mcp.direct import Direct
 
 AGENTS: tuple[Agent, ...] = ("claude", "codex", "agy")
@@ -31,6 +34,7 @@ if agent == "agy":
     prompt = event["message"]["content"]
 base = {"claude": ["-p", "--output-format", "json"], "codex": ["exec", "--json"],
         "agy": ["--input-format", "stream-json", "--output-format", "stream-json"]}[agent]
+base.extend(json.loads(os.environ.get("TEST_SPAWN_ARGS", "{}")).get(agent, []))
 flag = {"claude": "--resume", "codex": "resume", "agy": "--conversation"}[agent]
 if agent == "codex":
     assert args.pop() == "-"
@@ -112,6 +116,55 @@ class NativeTests(unittest.TestCase):
                 self.assertFalse((self.root / "bad").exists())
                 with self.assertRaises(ValueError):
                     self.cli.interrupt(sid)
+
+    def test_spawn_settings_are_optional_private_and_per_agent(self):
+        self.assertEqual(load_spawn_args(), {})
+        path = self.root / ".config/agent-remote-mcp/spawn.toml"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            '[claude]\nextra_args = ["--model", "private-value"]\n'
+            '[codex]\nskip_permissions = true\nextra_args = ["-c", "key=42"]\n'
+        )
+        path.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "private"):
+            load_spawn_args()
+        path.chmod(0o600)
+        with redirect_stderr(StringIO()) as log:
+            flags = load_spawn_args()
+        self.assertEqual(
+            flags,
+            {
+                "claude": ("--model", "private-value"),
+                "codex": ("-c", "key=42", "--dangerously-bypass-approvals-and-sandbox"),
+            },
+        )
+        self.assertIn("codex", log.getvalue())
+        self.assertNotIn("private-value", log.getvalue())
+        other = path.rename(self.root / "other")
+        path.symlink_to(other)
+        with self.assertRaises(OSError):
+            load_spawn_args()
+
+    def test_invalid_spawn_settings_fail_closed_without_logging_values(self):
+        path = self.root / ".config/agent-remote-mcp/spawn.toml"
+        path.parent.mkdir(parents=True)
+        path.touch(mode=0o600)
+        for data in [
+            "[typo]\nskip_permissions = true",
+            "[agy]\nskip_permission = true",
+            '[claude]\nskip_permissions = "true"',
+            '[codex]\nextra_args = "--model private-value"',
+            '[codex]\nextra_args = ["--cd=private-value"]',
+            '[claude]\nextra_args = ["--resume", "private-value"]',
+            '[agy]\nextra_args = ["--input-format", "private-value"]',
+            '[agy]\nextra_args = ["private-value"]',
+            '[claude]\nextra_args = ["--model", "\\u0000"]',
+        ]:
+            with self.subTest(data=data):
+                path.write_text(data)
+                with self.assertRaises(ValueError) as error:
+                    load_spawn_args()
+                self.assertNotIn("private-value", str(error.exception))
 
     def test_errors_and_mismatched_conversation_fail_closed(self):
         for agent in AGENTS:

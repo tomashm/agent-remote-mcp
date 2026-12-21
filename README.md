@@ -74,6 +74,26 @@ Agent Remote MCP never resumes an existing interactive conversation in a second 
 
 cmux uses `agent-msg` when available and falls back to `cmux agent message` when the helper is absent. Delivery depends on the receiving agent's hooks. Herdr accepts prompts only for an idle, ready agent. See [optional hook setup](docs/hooks.md).
 
+### Flags for spawned agents
+
+By default the server adds no extra arguments. To set per-agent flags, create `~/.config/agent-remote-mcp/spawn.toml` with permissions `600`. Restart `serve` or `stdio` after editing it. Read-only servers ignore this file.
+
+```toml
+[claude]
+extra_args = ["--model", "sonnet"]
+skip_permissions = false
+
+[codex]
+extra_args = ["--sandbox", "workspace-write"]
+
+[agy]
+extra_args = ["--effort", "medium"]
+```
+
+Each array item is one literal argument. Leave prompt input, output format, working directory and resume IDs to the server. Keep secrets out of command-line arguments. These settings apply to `spawn_agent` and every follow-up on its launch ID. Existing interactive sessions keep their own settings. MCP clients cannot supply or override flags.
+
+Use `skip_permissions = true` only in an isolated environment. Every control client can start agents with these permissions. [Claude Code](https://code.claude.com/docs/en/cli-reference) and [agy](https://antigravity.google/docs/cli/headless/) receive `--dangerously-skip-permissions`. [Codex](https://developers.openai.com/codex/cli/reference/) receives `--dangerously-bypass-approvals-and-sandbox`, which also disables sandboxing. Remove any conflicting `--sandbox` setting first.
+
 ## Claude voice on iPhone
 
 [Claude voice mode](https://support.claude.com/en/articles/11101966-use-voice-mode) can use connected tools. [Anthropic connects from its cloud over HTTPS on port 443](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp). Putting your iPhone and computer on the same VPN does not give Anthropic access.
@@ -194,7 +214,7 @@ Anyone with the matching key and a route to the server can use its tools. Keys p
 
 To revoke a key, add `--rotate` to the matching key command. For example, `agent-remote key --read-only --rotate | pbcopy` replaces the inspection key. Existing clients lose access on their next request. Update the connector with the new key. Rotation leaves in-progress work running.
 
-The project list limits session selection, direct source reads and launch directories. Agents retain their own permissions and can change files or incur usage. The server never grants approvals. A headless CLI may deny an action that requires approval. Interactive approvals stay in the terminal.
+The project list limits session selection, direct source reads and launch directories. Agents can change files or incur usage. Their CLI settings and [spawn flags](#flags-for-spawned-agents) determine what they can do without prompting. Interactive approvals stay in the terminal.
 
 Source reads use tracked working copies at Git roots and skip hidden paths, common credential names, symlinks, binary files and files above 1 MiB. Code, session replies and terminal output may still contain secrets. Requested data passes through the client service and any HTTPS provider.
 

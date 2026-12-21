@@ -1,12 +1,9 @@
 """One-shot completion alerts with destinations chosen only by the local operator."""
 
 import json
-import os
-import stat
 import subprocess
 import sys
 import threading
-import tomllib
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
@@ -15,6 +12,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
+from .config import private_config
 from .sessions import Sessions
 
 
@@ -60,20 +58,8 @@ class Config(BaseModel, extra="forbid"):
 
 
 def load_config() -> Config | None:
-    path = Path.home() / ".config/agent-remote-mcp/notifications.toml"
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as file:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError(f"Expected a private file owned by you at {path} (mode 600).")
-        try:
-            config = Config.model_validate(tomllib.load(file))
-        except ValueError:
-            raise ValueError(f"Invalid notifications configuration at {path}.") from None
-    return config if config.enabled else None
+    config = private_config("notifications", Config)
+    return config if config and config.enabled else None
 
 
 def post(url: str, payload: dict[str, str], token: SecretStr | None = None) -> bytes:

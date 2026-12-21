@@ -9,4 +9,5 @@ api-key
 read-only-key
 allow-control-key
 notifications.toml
+spawn.toml
 .DS_Store

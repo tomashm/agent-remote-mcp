@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import secrets
 import socket
@@ -223,6 +224,70 @@ class ShutdownTests(unittest.TestCase):
 
 
 class LocalClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_flags_are_fixed_at_startup_for_spawn_and_resume(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = home / "project"
+        root.mkdir()
+        env = install_stubs(root)
+        env["HOME"] = str(home)
+        config = home / ".config/agent-remote-mcp/spawn.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text(
+            '[claude]\nskip_permissions = true\nextra_args = ["--model", "test model"]\n'
+            "[codex]\nskip_permissions = true\n"
+            '[agy]\nskip_permissions = true\nextra_args = ["--agent", "$(touch bad)"]\n'
+        )
+        config.chmod(0o600)
+        expected = {
+            "claude": ["--model", "test model", "--dangerously-skip-permissions"],
+            "codex": ["--dangerously-bypass-approvals-and-sandbox"],
+            "agy": ["--agent", "$(touch bad)", "--dangerously-skip-permissions"],
+        }
+        env["TEST_SPAWN_ARGS"] = json.dumps(expected)
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "agent_remote_mcp.cli", "stdio", "--project", str(root)],
+            env=env,
+        )
+        async with stdio_client(params) as streams, ClientSession(*streams) as client:
+            await client.initialize()
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            self.assertEqual(
+                set(tools["spawn_agent"].inputSchema["properties"]), {"project", "agent", "task"}
+            )
+            config.write_text("[claude]\nskip_permissions = false")
+            for agent in expected:
+                with self.subTest(agent=agent):
+                    launch = await client.call_tool(
+                        "spawn_agent",
+                        {
+                            "agent": agent,
+                            "project": root.name,
+                            "task": "first",
+                            "extra_args": ["--client-override"],
+                            "skip_permissions": False,
+                        },
+                    )
+                    assert launch.structuredContent is not None
+                    sid = launch.structuredContent["launch_id"]
+                    for turn in ["first", "next"]:
+                        if turn == "next":
+                            result = await client.call_tool(
+                                "send_message", {"session_id": sid, "text": turn}
+                            )
+                            self.assertFalse(result.isError)
+                        async with asyncio.timeout(5):
+                            while True:
+                                result = await client.call_tool("read_session", {"session_id": sid})
+                                detail = result.structuredContent
+                                assert detail is not None
+                                if detail["state"] != "working":
+                                    break
+                                await asyncio.sleep(0.02)
+                        self.assertEqual(detail["state"], "idle")
+                        self.assertTrue(detail["replies"][-1]["text"].endswith(turn))
+            self.assertFalse((root / "bad").exists())
+
     async def test_identical_tools_and_native_turns_across_adapters(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -300,8 +365,14 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(answer.isError)
 
     async def test_stdio_read_only_omits_controls(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = home / ".config/agent-remote-mcp/spawn.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("invalid settings must be ignored by read-only servers")
         params = StdioServerParameters(
-            command=sys.executable, args=["-m", "agent_remote_mcp.cli", "stdio", "--read-only"]
+            command=sys.executable,
+            args=["-m", "agent_remote_mcp.cli", "stdio", "--read-only"],
+            env={"HOME": str(home)},
         )
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             await client.initialize()

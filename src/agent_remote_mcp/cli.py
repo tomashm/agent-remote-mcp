@@ -186,6 +186,7 @@ def main() -> None:
 
         import uvicorn
 
+        from .config import load_spawn_args
         from .http import authenticated
         from .notifications import Notifications, load_config
         from .server import build_server
@@ -197,9 +198,11 @@ def main() -> None:
             address = authority(host, args.port)
             remote = args.online or args.vpn is not None
             mode = args.access or (Access.READ if remote else Access.LOCAL)
-        if mode is not Access.READ and (settings := load_config()):
-            notifications = Notifications(backend, settings)
-            notifications.thread.start()
+        if mode is not Access.READ:
+            backend.direct.spawn_args = load_spawn_args()
+            if settings := load_config():
+                notifications = Notifications(backend, settings)
+                notifications.thread.start()
         server = build_server(
             backend,
             read_only=mode is Access.READ,

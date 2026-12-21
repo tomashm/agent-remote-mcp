@@ -1,0 +1,65 @@
+"""Private settings read once when the local operator starts the server."""
+
+import os
+import stat
+import sys
+import tomllib
+from pathlib import Path
+
+from pydantic import BaseModel, RootModel, StrictBool
+
+from .backend import Agent
+
+
+def private_config[T: BaseModel](name: str, schema: type[T]) -> T | None:
+    path = Path.home() / ".config/agent-remote-mcp" / f"{name}.toml"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError(f"Expected a private file owned by you at {path} (mode 600).")
+        try:
+            return schema.model_validate(tomllib.load(file))
+        except ValueError:
+            raise ValueError(f"Invalid {name} configuration at {path}.") from None
+
+
+class SpawnOptions(BaseModel, extra="forbid"):
+    extra_args: tuple[str, ...] = ()
+    skip_permissions: StrictBool = False
+
+
+SKIP_PERMISSIONS: dict[Agent, str] = {
+    "claude": "--dangerously-skip-permissions",
+    "codex": "--dangerously-bypass-approvals-and-sandbox",
+    "agy": "--dangerously-skip-permissions",
+}
+
+
+def load_spawn_args() -> dict[Agent, tuple[str, ...]]:
+    config = private_config("spawn", RootModel[dict[Agent, SpawnOptions]])
+    result: dict[Agent, tuple[str, ...]] = {}
+    if config is None:
+        return result
+    for agent, options in config.root.items():
+        args = options.extra_args
+        reserved = {"--", "-", "--input-format", "--output-format", "--resume", "--continue"}
+        if agent == "codex":
+            reserved.update({"--json", "--cd", "-C", "--last"})
+        else:
+            reserved.update({"-r", "-c", "-p", "--print", "--conversation", "--prompt"})
+        if (args and not args[0].startswith("-")) or any(
+            "\0" in arg or arg.partition("=")[0] in reserved for arg in args
+        ):
+            raise ValueError(f"Invalid or reserved arguments in spawn.toml for {agent}.")
+        flag = SKIP_PERMISSIONS[agent]
+        bypass = flag in args or (agent == "codex" and "--yolo" in args)
+        if options.skip_permissions and not bypass:
+            args = (*args, flag)
+        if options.skip_permissions or bypass:
+            print(f"Warning: {agent} will skip permission checks.", file=sys.stderr)
+        result[agent] = args
+    return result

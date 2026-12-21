@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from agent_remote_mcp import cmux, transcripts
 from agent_remote_mcp.backend import Live, Terminal
+from agent_remote_mcp.server import Details
 from agent_remote_mcp.sessions import Sessions
 
 UID = "12345678-0000-4000-8000-0000abcdef12"
@@ -234,6 +235,46 @@ class AgentTests(unittest.TestCase):
             self.assertRaises(ValueError),
         ):
             cmux.delivery(self.session, "12345678")
+
+    def test_read_session_with_message_id_formats_cmux_reply_times(self):
+        original = {
+            "sender_surface_id": SENDER,
+            "recipient_surface_id": SURFACE,
+            "id": UID,
+            "state": "read",
+        }
+        replies = [
+            {
+                "sender_surface_id": SURFACE,
+                "recipient_surface_id": SENDER,
+                "in_reply_to": UID,
+                "created_at": created,
+                "body": "answer",
+            }
+            for created in (1700000000.1256, 0, None)
+        ]
+        with (
+            patch.object(self.hub, "resolve", return_value=(self.session, self.root)),
+            patch("agent_remote_mcp.cmux.rpc", return_value=INPUT),
+            patch(
+                "agent_remote_mcp.cmux.cmux",
+                side_effect=[
+                    {"messages": [original]},
+                    {"messages": replies},
+                ],
+            ),
+        ):
+            details = Details.model_validate(self.hub.read(self.session.id, 1, False, UID[:8]))
+        self.assertEqual(details.delivery, "read")
+        self.assertEqual(
+            [r.time for r in details.direct_replies],
+            ["2023-11-14T22:13:20.125+00:00", "1970-01-01T00:00:00.000+00:00", None],
+        )
+
+    def test_invalid_reply_time_is_omitted(self):
+        for created in (True, float("nan"), 10**30, {}):
+            with self.subTest(created=created):
+                self.assertIsNone(cmux.reply_time(created))
 
     def test_escape_only_during_active_turn(self):
         with patch("agent_remote_mcp.cmux.rpc") as rpc, patch("agent_remote_mcp.cmux.run") as cmd:

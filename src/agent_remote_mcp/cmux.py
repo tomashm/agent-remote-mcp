@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from .backend import AGENTS, Live, State, Terminal, uuid
+from .backend import AGENTS, Live, State, Terminal, timestamp, uuid
 from .local import cmux, rpc, run
 
 
@@ -175,6 +175,17 @@ def message(session: Live, text: str) -> dict:
     return {"session_id": session.id, "message_id": match[1], "delivery": match[3]}
 
 
+def reply_time(created: object) -> str | None:
+    if isinstance(created, str):
+        return created
+    if isinstance(created, (int, float)) and not isinstance(created, bool):
+        try:
+            return timestamp(created)
+        except (ValueError, OverflowError, OSError):
+            return None
+    return None
+
+
 def delivery(session: Live, message_id: str) -> dict:
     """Only expose replies to this server's message in the specified session."""
     sender = os.environ.get("CMUX_SURFACE_ID")
@@ -195,7 +206,7 @@ def delivery(session: Live, message_id: str) -> dict:
         raise ValueError("No matching outgoing message in this terminal's recent inbox.")
     original = matches[0]
     responses = [
-        {"time": row["created_at"], "text": row["body"][:3000]}
+        {"time": reply_time(row.get("created_at")), "text": row["body"][:3000]}
         for row in inbox(sender)
         if row.get("sender_surface_id") == target(session)
         and row.get("recipient_surface_id") == sender

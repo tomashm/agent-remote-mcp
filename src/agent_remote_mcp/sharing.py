@@ -10,7 +10,9 @@ from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlencode
 
+from . import SERVER_NAME
 from .http import ACCESS_HEADER, CHALLENGE, Access
 from .local import run
 
@@ -72,6 +74,18 @@ def check_local(port: int, access: Access = Access.READ) -> None:
         ) from None
 
 
+def claude_setup_url(host: str) -> str:
+    """Match `claude mcp add --web`. Claude collects the API key separately."""
+    query = urlencode(
+        {
+            "modal": "add-custom-connector",
+            "connectorName": SERVER_NAME,
+            "connectorUrl": f"https://{host}/mcp",
+        }
+    )
+    return f"https://claude.ai/customize/connectors?{query}"
+
+
 async def verify_public(host: str, access: Access) -> None:
     def check() -> bool:
         return requires_key(HTTPSConnection(host, timeout=4), access)
@@ -81,7 +95,9 @@ async def verify_public(host: str, access: Access) -> None:
         with suppress(OSError, HTTPException):
             if await asyncio.to_thread(check):
                 print(
-                    "Ready. The public URL returned the MCP authentication challenge.", flush=True
+                    "Ready. The public URL returned the MCP authentication challenge.\n"
+                    f"Add to Claude ({SERVER_NAME})\n{claude_setup_url(host)}",
+                    flush=True,
                 )
                 return
     raise ValueError("Could not verify public authentication. Check DNS and the tunnel connection.")
@@ -112,7 +128,9 @@ async def relay_status(output: asyncio.StreamReader, named: bool, access: Access
         if b"Registered tunnel connection" in line:
             if named:
                 print(
-                    "Cloudflare connected. Append /mcp to your configured HTTPS hostname.",
+                    "Cloudflare connected. Append /mcp to your configured HTTPS hostname.\n"
+                    "To add to Claude, replace YOUR-HOSTNAME and run this with Claude Code installed.\n"
+                    f'claude mcp add --web "{SERVER_NAME}" https://YOUR-HOSTNAME/mcp',
                     flush=True,
                 )
                 break

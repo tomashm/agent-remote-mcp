@@ -9,7 +9,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from . import hooks
+from . import SERVER_NAME, hooks
 from .backend import Adapter
 from .http import Access, load_key
 from .projects import projects
@@ -187,7 +187,7 @@ def main() -> None:
         )
         app = authenticated(server.streamable_http_app(), mode)
         print(
-            f"Starting Agent Remote MCP at http://{address}/mcp",
+            f"Starting {SERVER_NAME} at http://{address}/mcp",
             file=sys.stderr,
             flush=True,
         )

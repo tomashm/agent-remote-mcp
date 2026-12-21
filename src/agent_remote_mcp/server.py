@@ -8,7 +8,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from . import projects
+from . import SERVER_NAME, projects
 from .backend import Agent, State, validate_prompt
 from .http import ORIGINS
 from .sessions import Sessions
@@ -78,7 +78,7 @@ def build_server(
 ) -> FastMCP:
     roots = backend.roots
     server = FastMCP(
-        "Agent Remote MCP",
+        SERVER_NAME,
         instructions=GUIDE,
         stateless_http=True,
         json_response=True,

@@ -11,8 +11,10 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from . import SERVER_NAME
+
 ORIGINS = ["https://claude.ai", "https://chatgpt.com"]
-CHALLENGE = 'Bearer realm="Agent Remote MCP"'
+CHALLENGE = f'Bearer realm="{SERVER_NAME}"'
 ACCESS_HEADER = "X-Agent-Remote-Access"
 
 
@@ -35,7 +37,7 @@ def read_key(path: Path) -> str:
             raise ValueError(f"Expected a private file owned by you at {path} (mode 600).")
         key = stream.read(66).removesuffix(b"\n")
     if len(key) != 64 or any(c not in b"0123456789abcdef" for c in key):
-        raise ValueError(f"Invalid Agent Remote MCP key at {path}.")
+        raise ValueError(f"Invalid {SERVER_NAME} key at {path}.")
     return key.decode("ascii")
 
 

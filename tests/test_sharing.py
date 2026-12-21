@@ -303,6 +303,11 @@ class SharingTests(unittest.TestCase):
             conn.return_value.request.side_effect = [OSError(), None]
             asyncio.run(verify_public("sample.trycloudflare.com", Access.READ))
             self.assertIn("Ready.", out.getvalue())
+            self.assertEqual(
+                out.getvalue().splitlines()[-1],
+                "https://claude.ai/customize/connectors?modal=add-custom-connector"
+                "&connectorName=Agent+Remote+MCP&connectorUrl=https%3A%2F%2Fsample.trycloudflare.com%2Fmcp",
+            )
             self.assertEqual(conn.return_value.request.call_count, 2)
             conn.return_value.request.assert_called_with("GET", "/mcp")
 
@@ -313,12 +318,13 @@ class SharingTests(unittest.TestCase):
             patch.dict(os.environ, {**self.env, "REGISTER": "1"}),
             patch("agent_remote_mcp.sharing.HTTPSConnection") as conn,
             patch("asyncio.sleep"),
-            redirect_stdout(StringIO()),
+            redirect_stdout(StringIO()) as out,
             redirect_stderr(StringIO()),
         ):
             conn.return_value.getresponse.return_value.status = 200
             with self.assertRaisesRegex(ValueError, "anonymous"):
                 asyncio.run(asyncio.wait_for(share(self.port), timeout=6))
+            self.assertNotIn("claude.ai", out.getvalue())
             self.assertEqual(conn.return_value.request.call_count, 1)
             self.assertTrue((self.project / "stopped").is_file())
 
@@ -351,6 +357,7 @@ class SharingTests(unittest.TestCase):
         output = process.communicate(timeout=7)[0]
         self.assertEqual(process.returncode, 0, output)
         self.assertIn("https://example-test.trycloudflare.com/mcp", output)
+        self.assertNotIn("claude.ai", output)
         self.assertNotIn("private tunnel log", output)
         self.assertIn("agent-remote key --read-only", output)
         key = (self.home / ".config/agent-remote-mcp/read-only-key").read_text().strip()
@@ -368,6 +375,7 @@ class SharingTests(unittest.TestCase):
         self.assertNotIn("named-test-credential", str(args) + output)
         self.assertNotIn("unexpected-secret", output)
         self.assertNotIn("trycloudflare.com", output)
+        self.assertIn('claude mcp add --web "Agent Remote MCP" https://YOUR-HOSTNAME/mcp', output)
         self.assertTrue((self.project / "stopped").exists())
 
     def test_invalid_modes_never_start_tunnel(self):

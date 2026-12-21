@@ -1,0 +1,256 @@
+"""Run individual turns with each CLI's headless protocol and resume by exact ID."""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import threading
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from secrets import token_hex
+from typing import IO
+
+from .backend import Agent, State, timestamp
+from .projects import get_project
+
+
+def invocation(agent: Agent, conversation: str | None, text: str) -> tuple[list[str], bytes]:
+    if agent == "claude":
+        resume = ["--resume", conversation] if conversation else []
+        return ["claude", "-p", "--output-format", "json", *resume], text.encode()
+    if agent == "codex":
+        resume = ["resume", conversation] if conversation else []
+        return ["codex", "exec", "--json", *resume, "-"], text.encode()
+    resume = ["--conversation", conversation] if conversation else []
+    prompt = json.dumps({"event": "user", "message": {"content": text}}) + "\n"
+    return [
+        "agy",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        *resume,
+    ], prompt.encode()
+
+
+def result(agent: Agent, stream: IO[bytes]) -> tuple[str, str]:
+    """Keep final agent text and the provider's conversation ID. Discard tool events."""
+    conversation = answer = None
+    if agent == "claude":
+        data = json.load(stream)
+        if not data.get("is_error"):
+            conversation, answer = data.get("session_id"), data.get("result")
+    else:
+        for line in stream:
+            event = json.loads(line)
+            if agent == "agy":
+                if event.get("event") == "result":
+                    data = event["result"]
+                    if data.get("status") != "SUCCESS":
+                        raise ValueError("Unsuccessful agy turn.")
+                    conversation, answer = data.get("conversation_id"), data.get("response")
+            elif event.get("type") == "thread.started":
+                conversation = event.get("thread_id")
+            elif event.get("type") == "item.completed":
+                item = event["item"]
+                if item.get("type") == "agent_message":
+                    answer = item.get("text")
+            elif event.get("type") == "turn.failed":
+                raise ValueError("Unsuccessful Codex turn.")
+    if not isinstance(conversation, str) or not re.fullmatch(
+        r"[a-zA-Z0-9][\w-]{0,127}", conversation
+    ):
+        raise ValueError("Missing conversation ID.")
+    if not isinstance(answer, str):
+        raise TypeError("Missing agent response.")
+    return conversation, answer
+
+
+@dataclass
+class Job:
+    agent: Agent
+    root: Path
+    title: str
+    id: str = field(default_factory=lambda: token_hex(6))
+    conversation: str | None = None
+    state: State = "working"
+    updated: str = field(default_factory=timestamp)
+    replies: deque[dict] = field(default_factory=lambda: deque(maxlen=5))
+    process: subprocess.Popen[bytes] | None = None
+    error: str | None = None
+
+    def summary(self) -> dict:
+        row = {
+            "id": self.id,
+            "agent": self.agent,
+            "title": self.title,
+            "project": self.root.name,
+            "state": self.state,
+            "updated": self.updated,
+            "directory": ".",
+            "workspace": None,
+            "can_send": self.process is None and self.conversation is not None,
+            "can_interrupt": self.process is not None,
+            "has_screen": False,
+        }
+        if self.error:
+            row["error"] = self.error
+        return row
+
+
+def stop(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+    except ProcessLookupError:
+        pass
+
+
+class Direct:
+    """Only resume conversations started in this process."""
+
+    def __init__(self, roots: dict[str, Path]):
+        self.roots = roots
+        self.jobs: dict[str, Job] = {}
+        self.lock = threading.Lock()
+
+    def _find(self, session_id: str) -> Job:
+        if session_id not in self.jobs:
+            raise ValueError("No session with this ID in the current Ringback process.")
+        return self.jobs[session_id]
+
+    def list_sessions(self, previews: bool) -> list[dict]:
+        with self.lock:
+            rows = []
+            for job in sorted(self.jobs.values(), key=lambda j: j.updated, reverse=True):
+                row = job.summary()
+                if previews and job.replies:
+                    last = job.replies[-1]
+                    row["latest"] = {
+                        **last,
+                        "text": last["text"][:220],
+                        "truncated": last["truncated"] or len(last["text"]) > 220,
+                    }
+                rows.append(row)
+            return rows
+
+    def read(self, session_id: str, count: int, screen: bool, message_id: str | None) -> dict:
+        if message_id:
+            raise ValueError("Use a message_id only when send_message returned one.")
+        with self.lock:
+            job = self._find(session_id)
+            return {**job.summary(), "replies": list(job.replies)[-count:], "screen": None}
+
+    def _start(self, job: Job, text: str) -> None:
+        args, payload = invocation(job.agent, job.conversation, text)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "CMUX_", "HERDR_"))
+            and k not in {"CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID"}
+        }
+        env["RINGBACK_MANAGED"] = "1"
+        try:
+            process = subprocess.Popen(
+                args,
+                cwd=get_project(self.roots, job.root.name),
+                env=env,
+                start_new_session=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            raise ValueError(f"Cannot start {job.agent}. Check the CLI and project.") from None
+        job.process = process
+        job.state = "working"
+        job.error = None
+        job.updated = timestamp()
+        threading.Thread(target=self._finish, args=(job, process, payload), daemon=True).start()
+
+    def _finish(self, job: Job, process: subprocess.Popen[bytes], payload: bytes) -> None:
+        assert process.stdin and process.stdout
+        response = None
+        try:
+            with process.stdin:
+                process.stdin.write(payload)
+            response = result(job.agent, process.stdout)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            # Closing a broken protocol stream lets the CLI exit without logging private output.
+            pass
+        finally:
+            process.stdout.close()
+            code = process.wait()
+        with self.lock:
+            if job.process is not process:
+                return
+            job.process = None
+            job.updated = timestamp()
+            if code or response is None:
+                job.state = "failed"
+                job.error = f"{job.agent} returned no usable result (exit {code}). Check login, permissions and project trust."
+            elif job.conversation and response[0] != job.conversation:
+                job.state = "failed"
+                job.error = (
+                    "The CLI returned a different conversation ID. Check the session locally."
+                )
+            else:
+                job.conversation, answer = response
+                job.replies.append(
+                    {"time": job.updated, "text": answer[:3000], "truncated": len(answer) > 3000}
+                )
+                job.state = "idle"
+
+    def spawn(self, root: Path, agent: Agent, task: str) -> dict:
+        with self.lock:
+            job = Job(agent, root, " ".join(task.split())[:80])
+            self._start(job, task)
+            self.jobs[job.id] = job
+            return {**job.summary(), "launch_id": job.id}
+
+    def send(self, session_id: str, text: str) -> dict:
+        with self.lock:
+            job = self._find(session_id)
+            if job.process:
+                raise ValueError("This agent is still working. Wait or interrupt its current turn.")
+            if not job.conversation:
+                raise ValueError("No completed turn to resume. Start a new session.")
+            self._start(job, text)
+            return {"session_id": job.id, "delivery": "submitted"}
+
+    def interrupt(self, session_id: str) -> dict:
+        with self.lock:
+            job = self._find(session_id)
+            if job.process is None or job.process.poll() is not None:
+                raise ValueError("This agent has no running turn.")
+            stop(job.process)
+            job.process = None
+            job.state = "interrupted"
+            job.updated = timestamp()
+            return {"session_id": job.id, "interrupt_requested": True}
+
+    def close(self) -> None:
+        with self.lock:
+            for job in self.jobs.values():
+                if job.process:
+                    stop(job.process)
+            self.jobs.clear()
+
+    def owns(self, session_id: str) -> bool:
+        with self.lock:
+            return session_id in self.jobs
+
+    def identities(self) -> tuple[set[int], set[tuple[Agent, str]]]:
+        with self.lock:
+            return (
+                {job.process.pid for job in self.jobs.values() if job.process},
+                {(job.agent, job.conversation) for job in self.jobs.values() if job.conversation},
+            )

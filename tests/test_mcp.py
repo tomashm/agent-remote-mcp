@@ -13,10 +13,12 @@ import uvicorn
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from test_direct import install_stubs
 
 from ringback.cli import share
 from ringback.http import authenticated, load_key
 from ringback.server import build_server
+from ringback.sessions import Sessions
 
 READ = {
     "list_projects",
@@ -44,6 +46,77 @@ class KeyTests(unittest.TestCase):
 
 
 class LocalClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_identical_tools_and_native_turns_across_adapters(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        env = install_stubs(root)
+        (root / "home").mkdir()
+        env.update(
+            CMUX_SURFACE_ID="parent", HERDR_ENV="1", CODEX_HOME=str(root), HOME=str(root / "home")
+        )
+        for name, body in [
+            ("cmux", 'echo \'{"sessions":[],"windows":[]}\''),
+            ("herdr", 'echo \'{"result":{"agents":[]}}\''),
+        ]:
+            script = root / "bin" / name
+            script.write_text("#!/bin/sh\n" + body + "\n")
+            script.chmod(0o700)
+        schema = None
+        for adapter, agent in [(None, "claude"), ("cmux", "codex"), ("herdr", "agy")]:
+            with self.subTest(adapter=adapter):
+                args = ["-m", "ringback.cli", "stdio", "--project", str(root)]
+                if adapter:
+                    args.extend(["--adapter", adapter])
+                params = StdioServerParameters(command=sys.executable, args=args, env=env)
+                async with stdio_client(params) as streams, ClientSession(*streams) as client:
+                    await client.initialize()
+                    tools = (await client.list_tools()).tools
+                    self.assertEqual({t.name for t in tools}, READ | WRITE)
+                    if schema is None:
+                        schema = tools
+                    self.assertEqual(tools, schema)
+
+                    async def call(name, **kwargs):
+                        ans = await client.call_tool(name, kwargs)
+                        self.assertFalse(ans.isError, ans.content)
+                        assert ans.structuredContent is not None
+                        return ans.structuredContent
+
+                    async def completed(sid):
+                        async with asyncio.timeout(6):
+                            while True:
+                                detail = await call("read_session", session_id=sid)
+                                if detail["state"] != "working":
+                                    return detail
+                                await asyncio.sleep(0.02)
+
+                    launch = await call("spawn_agent", project=root.name, agent=agent, task="test")
+                    sid = launch["launch_id"]
+                    self.assertEqual(sid, launch["id"])
+                    self.assertFalse(launch["has_screen"])
+                    self.assertEqual((await completed(sid))["state"], "idle")
+                    await call("send_message", session_id=sid, text="continue")
+                    self.assertEqual(
+                        (await completed(sid))["replies"][-1]["text"], "continued continue"
+                    )
+                    rows = await call(
+                        "list_sessions", project=root.name, agent=agent, previews=True
+                    )
+                    self.assertEqual(rows["warnings"], [])
+                    self.assertEqual(rows["count"], 1)
+                    self.assertEqual(rows["sessions"][0]["latest"]["text"], "continued continue")
+                    await call("send_message", session_id=sid, text="busy")
+                    self.assertTrue(
+                        (await call("interrupt_session", session_id=sid))["interrupt_requested"]
+                    )
+                    self.assertEqual((await completed(sid))["state"], "interrupted")
+                    for text in ["  ", "\x1b[1m", "enter\r"]:
+                        answer = await client.call_tool(
+                            "send_message", {"session_id": sid, "text": text}
+                        )
+                        self.assertTrue(answer.isError)
+
     async def test_stdio_read_only_omits_controls(self):
         params = StdioServerParameters(
             command=sys.executable, args=["-m", "ringback.cli", "stdio", "--read-only"]
@@ -60,7 +133,7 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
 class HttpTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.key = secrets.token_hex(32)
-        mcp = build_server({"sample": Path.cwd()})
+        mcp = build_server(Sessions({"sample": Path.cwd()}))
         self.app = authenticated(mcp.streamable_http_app(), self.key)
 
     async def test_header_boundaries(self):

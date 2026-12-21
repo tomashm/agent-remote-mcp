@@ -1,1 +1,1 @@
-"""Local agent tools for MCP clients."""
+"""Control local coding agents over MCP."""

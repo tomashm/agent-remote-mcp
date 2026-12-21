@@ -1,4 +1,4 @@
-"""Commands run on the Mac. Never forward a command line from an MCP client."""
+"""Run local tools. Never forward a command line from an MCP client."""
 
 import json
 import os
@@ -32,7 +32,7 @@ def run(
             f"Cannot start {args[0]}. Check the local installation and directory."
         ) from None
     if result.returncode not in ok:
-        raise ValueError(f"{args[0]} {args[1]} failed. Check the Mac before retrying.")
+        raise ValueError(f"{args[0]} {args[1]} failed. Check the local CLI before retrying.")
     return result.stdout.decode(errors="replace")
 
 

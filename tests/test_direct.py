@@ -1,0 +1,172 @@
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from ringback.backend import Agent
+from ringback.direct import Direct
+
+AGENTS: tuple[Agent, ...] = ("claude", "codex", "agy")
+# Each fixture accepts one CLI protocol. The only executable on PATH is a fixture.
+STUB = r"""
+import json, os, sys, time
+from pathlib import Path
+
+agent = Path(sys.argv[0]).name
+args = sys.argv[1:]
+uid = "00000000-0000-4000-8000-000000000001"
+if agent == "claude" and args == ["agents", "--json"]:
+    print("[]")
+    sys.exit(0)
+assert os.environ.get("RINGBACK_MANAGED") == "1"
+assert not any(k.startswith(("GIT_", "HERDR_", "CMUX_")) for k in os.environ)
+assert Path.cwd() == Path(os.environ["PROJECT"])
+prompt = sys.stdin.read()
+if agent == "agy":
+    event = json.loads(prompt)
+    assert event["event"] == "user"
+    prompt = event["message"]["content"]
+base = {"claude": ["-p", "--output-format", "json"], "codex": ["exec", "--json"],
+        "agy": ["--input-format", "stream-json", "--output-format", "stream-json"]}[agent]
+flag = {"claude": "--resume", "codex": "resume", "agy": "--conversation"}[agent]
+if agent == "codex":
+    assert args.pop() == "-"
+assert args == base or args == base + [flag, uid], args
+answer = ("continued " if args != base else "first ") + prompt
+if prompt == "busy":
+    time.sleep(30)
+if prompt == "bad":
+    print("malformed private data")
+    sys.exit(0)
+if prompt == "silent":
+    sys.exit(3)
+if prompt == "changed":
+    uid = "00000000-0000-4000-8000-000000000002"
+fail = prompt == "error"
+
+def event(**kwargs):
+    print(json.dumps(kwargs))
+
+if agent == "claude":
+    event(session_id=uid, result=answer, is_error=fail)
+elif agent == "codex":
+    event(type="thread.started", thread_id=uid)
+    event(type="item.completed", item={"type":"command_execution","text":"internal"})
+    event(type="item.completed", item={"type":"agent_message","text":answer})
+    event(type="turn.failed" if fail else "turn.completed")
+else:
+    event(event="tool", contents="internal")
+    event(event="result", result={"status":"ERROR" if fail else "SUCCESS",
+                                 "response":answer, "conversation_id":uid})
+"""
+
+
+def install_stubs(root: Path) -> dict[str, str]:
+    tools = root / "bin"
+    tools.mkdir()
+    for name in AGENTS:
+        program = tools / name
+        program.write_text(f"#!{sys.executable}\n" + STUB)
+        program.chmod(0o700)
+    return {"PATH": str(tools), "PROJECT": str(root), "HOME": str(root)}
+
+
+class NativeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        env = install_stubs(self.root)
+        self.enterContext(
+            patch.dict(os.environ, {**env, "CMUX_SURFACE_ID": "host", "HERDR_ENV": "1"})
+        )
+        self.cli = Direct({self.root.name: self.root})
+        self.addCleanup(self.cli.close)
+
+    def finished(self, sid):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            result = self.cli.read(sid, 5, False, None)
+            if result["state"] != "working":
+                return result
+            time.sleep(0.01)
+        self.fail("CLI stand-in did not finish")
+
+    def test_start_and_resume_exact_native_conversations(self):
+        for agent in AGENTS:
+            with self.subTest(agent=agent):
+                text = "--flag\n'quoted'\n$(touch bad) 💬"
+                launch = self.cli.spawn(self.root, agent, text)
+                sid = launch["launch_id"]
+                self.assertEqual(launch["id"], sid)
+                self.assertEqual(launch["state"], "working")
+                self.assertEqual(self.finished(sid)["state"], "idle")
+                self.assertTrue(self.finished(sid)["can_send"])
+                self.cli.send(sid, "again")
+                replies = self.finished(sid)["replies"]
+                self.assertEqual([r["text"] for r in replies], ["first " + text, "continued again"])
+                self.assertFalse((self.root / "bad").exists())
+                with self.assertRaises(ValueError):
+                    self.cli.interrupt(sid)
+
+    def test_errors_and_mismatched_conversation_fail_closed(self):
+        for agent in AGENTS:
+            for task in ["error", "bad", "silent"]:
+                with self.subTest(agent=agent, task=task):
+                    sid = self.cli.spawn(self.root, agent, task)["id"]
+                    result = self.finished(sid)
+                    self.assertEqual(result["state"], "failed")
+                    self.assertNotIn("private", result["error"])
+                    self.assertFalse(result["can_send"])
+                    with self.assertRaises(ValueError):
+                        self.cli.send(sid, "retry")
+            sid = self.cli.spawn(self.root, agent, "ok")["id"]
+            self.finished(sid)
+            self.cli.send(sid, "changed")
+            self.assertEqual(self.finished(sid)["state"], "failed")
+            self.assertEqual(len(self.finished(sid)["replies"]), 1)
+
+    def test_interrupt_and_shutdown_reap_processes(self):
+        sid = self.cli.spawn(self.root, "agy", "busy")["id"]
+        process = self.cli.jobs[sid].process
+        assert process
+        with self.assertRaises(ValueError):
+            self.cli.send(sid, "race")
+        self.cli.interrupt(sid)
+        self.assertIsNotNone(process.poll())
+        self.assertEqual(self.finished(sid)["state"], "interrupted")
+        self.assertFalse(self.finished(sid)["can_send"])
+        sid = self.cli.spawn(self.root, "claude", "ok")["id"]
+        self.finished(sid)
+        self.cli.send(sid, "busy")
+        self.cli.interrupt(sid)
+        self.cli.send(sid, "one more")
+        self.assertEqual(self.finished(sid)["replies"][-1]["text"], "continued one more")
+        sid = self.cli.spawn(self.root, "codex", "busy")["id"]
+        process = self.cli.jobs[sid].process
+        assert process
+        self.cli.close()
+        self.assertIsNotNone(process.poll())
+        self.assertFalse(self.cli.owns(sid))
+
+    def test_replies_and_previews_are_bounded(self):
+        sid = self.cli.spawn(self.root, "codex", "first")["id"]
+        self.finished(sid)
+        for _ in range(5):
+            self.cli.send(sid, "x" * 8000)
+            details = self.finished(sid)
+        self.assertEqual(len(details["replies"]), 5)
+        self.assertEqual(len(details["replies"][0]["text"]), 3000)
+        self.assertTrue(details["replies"][0]["truncated"])
+        self.assertNotIn("latest", self.cli.list_sessions(False)[0])
+        self.assertEqual(len(self.cli.list_sessions(True)[0]["latest"]["text"]), 220)
+
+    def test_missing_cli_and_unconfigured_project(self):
+        with patch.dict(os.environ, {"PATH": str(self.root)}), self.assertRaises(ValueError):
+            self.cli.spawn(self.root, "codex", "hello")
+        with self.assertRaises(ValueError):
+            self.cli.spawn(self.root.parent, "codex", "hello")
+        self.assertEqual(self.cli.list_sessions(False), [])

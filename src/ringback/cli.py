@@ -1,6 +1,7 @@
-"""Run Ringback from a terminal in cmux."""
+"""Run coding agents through MCP with or without a terminal multiplexer."""
 
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -8,23 +9,23 @@ from collections import Counter
 from http.client import HTTPConnection
 from pathlib import Path
 
-import uvicorn
-
-from .http import authenticated, load_key
+from . import hooks
+from .backend import Adapter
+from .http import load_key
 from .projects import projects
-from .server import build_server
-from .sessions import AGENTS, active_rows, sessions
+from .sessions import Sessions, discover
 
 DEFAULT_PORT = 8377
 
 
-def live_projects() -> list[Path]:
+def live_projects(adapter: Adapter | None) -> list[Path]:
     base = (Path.home() / "projects").resolve()
     paths = set()
-    for row in active_rows():
-        if row.get("agent") not in AGENTS or not row.get("cwd"):
-            continue
-        cwd = Path(row["cwd"]).expanduser().resolve()
+    sessions, warnings = discover(adapter)
+    for warning in warnings:
+        print(warning, file=sys.stderr)
+    for session in sessions:
+        cwd = session.cwd
         if not cwd.is_dir() or base not in cwd.parents:
             continue
         repo = next(
@@ -67,6 +68,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="ringback", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("key", help="Print the private HTTP API key for the connector")
+    hook = commands.add_parser("hook", help="Record a native lifecycle event from stdin")
+    hook.add_argument("agent", choices=["agy", "codex"])
     tunnel = commands.add_parser(
         "share", help="Expose a running server through a temporary public Cloudflare URL"
     )
@@ -78,6 +81,11 @@ def main() -> None:
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument(
+            "--adapter",
+            choices=["cmux", "herdr"],
+            help="Also connect existing terminal sessions. Native CLI support is always on.",
+        )
+        command.add_argument(
             "--project",
             type=Path,
             action="append",
@@ -87,7 +95,7 @@ def main() -> None:
         command.add_argument(
             "--live",
             action="store_true",
-            help="Include projects with live sessions under ~/projects at startup",
+            help="Add projects with active CLI or terminal sessions under ~/projects at startup",
         )
         if name != "doctor":
             command.add_argument("--read-only", action="store_true", help="Omit all control tools")
@@ -97,36 +105,54 @@ def main() -> None:
     if hasattr(args, "port") and not 1 <= args.port <= 65535:
         parser.error("Specify a port between 1 and 65535.")
 
+    backend = None
     try:
+        if args.command == "hook":
+            hooks.record(args.agent, json.load(sys.stdin))
+            return
         if args.command == "key":
             print(load_key(), end="\n" if sys.stdout.isatty() else "")
             return
         if args.command == "share":
             share(args.port)
             return
-        paths = args.project + (live_projects() if args.live else [])
+        paths = args.project + (live_projects(args.adapter) if args.live else [])
         if args.live and not paths:
             parser.error("No live projects under ~/projects. Specify --project.")
         roots = projects(paths or [Path.cwd()])
+        backend = Sessions(roots, args.adapter)
         if args.command == "doctor":
-            missing = []
-            for tool in ("cmux", "agent-msg", "git", "claude", "codex", "agy"):
-                path = shutil.which(tool)
-                print(tool, path or "missing")
-                if not path:
-                    missing.append(tool)
+            print("Native CLI with terminal adapter", args.adapter or "off")
+            tools = ["git", "claude", "codex", "agy"]
+            if args.adapter:
+                tools.append(args.adapter)
+            if args.adapter == "cmux":
+                tools.append("agent-msg")
+            for tool in tools:
+                print(tool, shutil.which(tool) or "unavailable")
             print("Projects", ", ".join(roots))
-            print("Live sessions", dict(Counter(s.agent for s in sessions(roots))))
-            if missing:
-                raise SystemExit(1)
+            rows, warnings = backend.list_sessions(False)
+            print("Sessions", dict(Counter(s["agent"] for s in rows)))
+            print("Accepting messages", sum(s["can_send"] for s in rows))
+            for warning in warnings:
+                print(warning, file=sys.stderr)
             return
-        server = build_server(roots, read_only=args.read_only)
+
+        import uvicorn
+
+        from .http import authenticated
+        from .server import build_server
+
+        server = build_server(backend, read_only=args.read_only)
         if args.command == "stdio":
             server.run(transport="stdio")
             return
         key = load_key()
         print(
             f"Ringback listening on http://127.0.0.1:{args.port}/mcp", file=sys.stderr, flush=True
+        )
+        print(
+            "Native CLI with terminal adapter", args.adapter or "off", file=sys.stderr, flush=True
         )
         print("Projects", ", ".join(roots), file=sys.stderr, flush=True)
         uvicorn.run(
@@ -141,6 +167,9 @@ def main() -> None:
         )
     except (OSError, ValueError) as exc:
         parser.exit(1, f"ringback: {exc}\n")
+    finally:
+        if backend is not None:
+            backend.direct.close()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,268 @@
+import json
+import os
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from ringback import cmux, transcripts
+from ringback.backend import Live, Terminal
+from ringback.sessions import Sessions
+
+UID = "12345678-0000-4000-8000-0000abcdef12"
+SURFACE = str(uuid4()).upper()
+SENDER = str(uuid4()).upper()
+INPUT = {
+    "surface_id": SURFACE,
+    "terminal": True,
+    "agent": True,
+    "state": "empty",
+    "lifecycle": "running",
+}
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.enterContext(
+            patch.dict(os.environ, {"HOME": str(self.home), "CMUX_SURFACE_ID": SENDER})
+        )
+        self.root = self.home / "project"
+        self.root.mkdir()
+        (self.root / ".git").mkdir()
+        self.roots = {"project": self.root}
+        self.row = {
+            "agent": "codex",
+            "cwd": str(self.root),
+            "session_id": UID,
+            "surface_id": SURFACE,
+            "stored_pid_exists": True,
+            "agent_lifecycle": "running",
+            "active_for_surface": True,
+        }
+        self.session = Live(
+            "codex",
+            UID,
+            self.root,
+            "Tests",
+            "working",
+            terminal=Terminal("cmux", SURFACE, "Work", True),
+        )
+        self.hub = Sessions(self.roots, "cmux")
+        self.enterContext(patch("ringback.sessions.claude_sessions", return_value=[]))
+        self.enterContext(patch("ringback.codex.discover", return_value=[]))
+
+    def test_registry_joins_live_terminals_and_prefers_active_row(self):
+        old = {
+            **self.row,
+            "active_for_surface": False,
+            "session_id": str(uuid4()),
+            "started_at": "2030",
+        }
+        dead = {**self.row, "surface_id": str(uuid4()), "stored_pid_exists": False}
+        closed = {**self.row, "surface_id": str(uuid4())}
+        tabs = [
+            {"type": "terminal", "id": s["surface_id"], "title": "Tests"} for s in [self.row, dead]
+        ]
+        workspace = {"title": "Work", "panes": [{"surfaces": tabs}]}
+        values = [
+            {"sessions": [old, dead, closed, self.row]},
+            {"windows": [{"workspaces": [workspace]}]},
+        ]
+        with patch("ringback.cmux.cmux", side_effect=values):
+            self.assertEqual(cmux.discover(), [self.session])
+
+    def test_scope_and_exact_ids(self):
+        forbidden = {
+            **self.row,
+            "cwd": str(self.home / "project-other"),
+            "session_id": str(uuid4()),
+        }
+        allowed = {**self.row, "cwd": str(self.root / "src")}
+        with patch("ringback.cmux.active_rows", return_value=[forbidden, allowed]):
+            session, root = self.hub.resolve("codex/" + UID)
+            self.assertEqual(session.summary(root)["directory"], "src")
+            for invalid in [
+                "abcdef",
+                "12345678",
+                "Tests",
+                SURFACE,
+                "claude/" + UID,
+                "codex/" + forbidden["session_id"],
+            ]:
+                with self.assertRaises(ValueError):
+                    self.hub.resolve(invalid)
+        with (
+            patch("ringback.cmux.active_rows", return_value=[self.row, self.row]),
+            self.assertRaises(ValueError),
+        ):
+            self.hub.resolve("codex/" + UID)
+
+    def test_legacy_names_and_busy_state(self):
+        state_file = self.home / ".cache/agent-msg/agy" / f"{SURFACE}.json"
+        state_file.parent.mkdir(parents=True)
+        state_file.write_text('{"busy":false}')
+        row = {**self.row, "agent": "antigravity"}
+        with patch("ringback.cmux.active_rows", return_value=[row]):
+            agy, _ = self.hub.resolve("agy/" + UID)
+            self.assertEqual((agy.agent, agy.state), ("agy", "idle"))
+        self.assertEqual(cmux.state({**row, "agent_lifecycle": "needsInput"}), "needs_input")
+
+    def test_transcripts_yield_only_visible_replies(self):
+        for agent, path, row in [
+            (
+                "claude",
+                f".claude/projects/app/{UID}.jsonl",
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "answer"},
+                            {"type": "tool_use", "text": "hidden"},
+                        ],
+                    },
+                },
+            ),
+            (
+                "codex",
+                f".codex/sessions/date/rollout-{UID}.jsonl",
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "answer"}],
+                    },
+                },
+            ),
+            (
+                "agy",
+                f".gemini/antigravity-cli/brain/{UID}/logs/transcript_full.jsonl",
+                {"type": "PLANNER_RESPONSE", "content": "answer"},
+            ),
+        ]:
+            with self.subTest(agent=agent):
+                transcript = self.home / path
+                transcript.parent.mkdir(parents=True)
+                transcript.write_text(
+                    json.dumps(row) + '\n{"type":"user","content":"other"}\n{"partial"'
+                )
+                target = replace(self.session, transcript=transcript, agent=agent)
+                self.assertEqual(
+                    [r["text"] for r in transcripts.recent_replies(target, 3)], ["answer"]
+                )
+                outside = self.home / f"{UID}.jsonl"
+                transcript.rename(outside)
+                transcript.symlink_to(outside)
+                self.assertEqual(transcripts.recent_replies(target, 3), [])
+
+    def test_read_pending_prompt_and_protect_draft(self):
+        with (
+            patch("ringback.cmux.rpc", return_value={**INPUT, "waiting_on_human": True}),
+            patch("ringback.cmux.run", return_value="Approve?") as cmd,
+        ):
+            self.assertEqual(cmux.screen(self.session), "Approve?")
+            cmd.assert_called_once_with("cmux", "read-screen", "--surface", SURFACE)
+        with (
+            patch("ringback.cmux.rpc", return_value={**INPUT, "state": "nonempty"}),
+            patch("ringback.cmux.run", return_value="draft"),
+            self.assertRaises(ValueError),
+        ):
+            cmux.screen(self.session)
+
+    def test_message_uses_stdin_and_exact_session(self):
+        payload = "one\n--help\n'$HOME'"
+        with (
+            patch("ringback.cmux.shutil.which", return_value="/bin/agent-msg"),
+            patch("ringback.cmux.rpc", return_value=INPUT),
+            patch(
+                "ringback.cmux.run", return_value="sent ABCD1234 to codex abcdef12: queued"
+            ) as cmd,
+        ):
+            receipt = cmux.message(self.session, payload)
+            cmd.assert_called_once_with("agent-msg", UID, "-", stdin=payload)
+            self.assertEqual(receipt["message_id"], "ABCD1234")
+            self.assertEqual(receipt["delivery"], "queued")
+
+    def test_native_message_when_helper_is_absent(self):
+        payload = "follow up"
+        with (
+            patch("ringback.cmux.shutil.which", return_value=None),
+            patch("ringback.cmux.rpc", return_value=INPUT),
+            patch(
+                "ringback.cmux.run",
+                return_value=json.dumps({"id": UID, "recipient_surface_id": SURFACE}),
+            ) as cmd,
+        ):
+            result = cmux.message(self.session, payload)
+            cmd.assert_called_once_with(
+                "cmux", "agent", "message", SURFACE, "--json", "--", "-", stdin=payload
+            )
+            self.assertEqual(result["message_id"], UID[:8])
+
+    def test_replies_require_same_sender_recipient_and_thread(self):
+        original = {
+            "sender_surface_id": SENDER,
+            "recipient_surface_id": SURFACE,
+            "id": UID,
+            "state": "read",
+        }
+        reply = {
+            "sender_surface_id": SURFACE,
+            "recipient_surface_id": SENDER,
+            "created_at": "now",
+            "in_reply_to": UID,
+            "body": "fixed",
+        }
+        others = [{**reply, "in_reply_to": "other"}, {**reply, "sender_surface_id": "other"}]
+        with patch(
+            "ringback.cmux.cmux",
+            side_effect=[{"messages": [original]}, {"messages": [*others, reply]}],
+        ):
+            result = cmux.delivery(self.session, "12345678")
+            self.assertEqual(result["direct_replies"], [{"time": "now", "text": "fixed"}])
+        with (
+            patch(
+                "ringback.cmux.cmux",
+                return_value={"messages": [{**original, "sender_surface_id": "other"}]},
+            ),
+            self.assertRaises(ValueError),
+        ):
+            cmux.delivery(self.session, "12345678")
+
+    def test_escape_only_during_active_turn(self):
+        with patch("ringback.cmux.rpc") as rpc, patch("ringback.cmux.run") as cmd:
+            for condition in [
+                {"state": "nonempty"},
+                {"waiting_on_human": True},
+                {"lifecycle": "idle"},
+                {"blocks_typing": True},
+                {"surface_id": "different"},
+                {"agent": False},
+            ]:
+                rpc.return_value = {**INPUT, **condition}
+                with self.assertRaises(ValueError):
+                    cmux.interrupt(self.session)
+            cmd.assert_not_called()
+            rpc.return_value = INPUT
+            cmux.interrupt(self.session)
+            cmd.assert_called_once_with("cmux", "send-key", "--surface", SURFACE, "escape")
+
+    def test_agy_unknown_state_requires_a_recognized_empty_prompt(self):
+        agy = replace(self.session, agent="agy")
+        with (
+            patch("ringback.cmux.rpc", return_value={**INPUT, "state": "unknown"}),
+            patch("ringback.cmux.run") as cmd,
+        ):
+            cmd.return_value = "> unfinished"
+            with self.assertRaises(ValueError):
+                cmux.interrupt(agy)
+            cmd.assert_called_once_with("cmux", "read-screen", "--surface", SURFACE)
+            cmd.return_value = "> Auto mode: normal (shift+tab to cycle)"
+            cmux.interrupt(agy)
+            cmd.assert_called_with("cmux", "send-key", "--surface", SURFACE, "escape")

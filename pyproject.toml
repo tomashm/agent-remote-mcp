@@ -1,7 +1,7 @@
 [project]
 name = "ringback-mcp"
 version = "0.1.0"
-description = "Control local Claude Code, Codex and agy sessions in cmux from an MCP client."
+description = "Control Claude Code, Codex and agy over MCP with optional cmux and Herdr adapters."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
@@ -9,10 +9,15 @@ dependencies = [
     "pydantic>=2.11,<3",
     "starlette>=0.49",
     "uvicorn>=0.35",
+    "websockets>=15,<18",
 ]
 
 [project.scripts]
 ringback = "ringback.cli:main"
+
+[project.urls]
+Repository = "https://github.com/tomashm/ringback-mcp"
+Issues = "https://github.com/tomashm/ringback-mcp/issues"
 
 [build-system]
 requires = ["uv_build>=0.10,<0.12"]

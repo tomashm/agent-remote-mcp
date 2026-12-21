@@ -66,6 +66,7 @@ def discover() -> list[Live]:
         cwd = Path(row["cwd"]).expanduser()
         if not cwd.is_absolute():
             continue
+        pid = row.get("pid")
         terminal = Terminal(
             "cmux",
             surface,
@@ -80,6 +81,7 @@ def discover() -> list[Live]:
                 cwd=cwd.resolve(),
                 title=row.get("title") or "",
                 state=state(row),
+                pid=pid if type(pid) is int and pid > 0 else None,
                 updated=row.get("updated_at"),
                 terminal=terminal,
                 transcript=Path(row["transcript_path"]) if row.get("transcript_path") else None,
@@ -158,6 +160,17 @@ def message(session: Live, text: str) -> dict:
         or info.get("lifecycle") == "needsInput"
     ):
         raise ValueError("cmux cannot confirm an agent ready for a message.")
+    # A resumed conversation can be registered on more than one surface.
+    address = session.uid
+    if session.pid:
+        matches = [r for r in discover() if r.id == session.id]
+        current = next((r for r in matches if target(r) == target(session)), None)
+        if current is None or current.pid not in (None, session.pid):
+            raise ValueError("The live terminal changed. Refresh list_sessions.")
+        if len(matches) > 1:
+            if current.pid is None:
+                raise ValueError("Cannot identify a unique process for this conversation.")
+            address = target(session)
     if not shutil.which("agent-msg"):
         raw = run("cmux", "agent", "message", target(session), "--json", "--", "-", stdin=text)
         receipt = json.loads(raw)
@@ -168,7 +181,7 @@ def message(session: Live, text: str) -> dict:
             "message_id": receipt["id"][:8],
             "delivery": "Queued in cmux. The recipient's hooks handle delivery.",
         }
-    result = run("agent-msg", session.uid, "-", stdin=text).strip()
+    result = run("agent-msg", address, "-", stdin=text).strip()
     match = re.fullmatch(r"sent ([a-fA-F0-9]{8}) to (.+?): (.+)", result)
     if not match:
         raise ValueError("Delivery unconfirmed. Check the session before sending again.")

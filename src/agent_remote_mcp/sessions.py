@@ -47,16 +47,63 @@ def claude_sessions() -> list[Live]:
     return results
 
 
-def discover(adapter: Adapter | None) -> tuple[list[Live], list[str]]:
+def merge_reports(rows: list[Live], roots: dict[str, Path] | None) -> Live | None:
+    """Combine reports for one exact agent and conversation inside one project."""
+    if len(rows) == 1:
+        return rows[0]
+    directories = {row.cwd for row in rows}
+    if len(directories) > 1:
+        # Native CLIs often report the launch directory, terminals the current one.
+        if roots is None:  # --live discovers repositories before roots are configured.
+            projects = {
+                next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), None)
+                for cwd in directories
+            }
+        else:
+            projects = {project_root(roots, cwd) for cwd in directories}
+        if None in projects or len(projects) != 1:
+            return None
+
+    native = [r for r in rows if not r.terminal]
+    terminals = [r for r in rows if r.terminal]
+    pids = {r.pid for r in native if r.pid}
+    if pids and any(r.pid for r in terminals):
+        terminals = [r for r in terminals if r.pid in pids]
+
+    # A conversation may be open on multiple live surfaces. Never pick one by age.
+    if len({r.terminal.target for r in terminals if r.terminal}) != 1:
+        if native:
+            return max(native, key=lambda r: r.updated or "")
+        return replace(rows[0], terminal=None, transcript=None, state="unknown")
+
+    terminal = max(terminals, key=lambda r: r.updated or "")
+    if not native:
+        return terminal
+    session = max(native, key=lambda r: (r.pid == terminal.pid, r.updated or ""))
+    state = session.state
+    if state == "unknown" or terminal.state == "needs_input":
+        state = terminal.state
+    return replace(
+        session,
+        terminal=terminal.terminal,
+        transcript=terminal.transcript or session.transcript,
+        title=terminal.title or session.title,
+        state=state,
+        updated=terminal.updated or session.updated,
+    )
+
+
+def discover(
+    adapter: Adapter | None, roots: dict[str, Path] | None = None
+) -> tuple[list[Live], list[str]]:
     """Optional integrations may be offline. Never block access to server-owned jobs."""
     sources = {"Claude Code": claude_sessions, "Codex": codex.discover}
     if adapter == "cmux":
         sources["cmux"] = cmux.discover
     if adapter == "herdr":
         sources["Herdr"] = herdr.discover
-    results: dict[str, Live] = {}
+    groups: dict[str, list[Live]] = {}
     warnings = []
-    ambiguous = set()
     for name, load in sources.items():
         try:
             rows = load()
@@ -64,39 +111,29 @@ def discover(adapter: Adapter | None) -> tuple[list[Live], list[str]]:
             warnings.append(f"Cannot list {name} sessions. Check the local CLI and connection.")
             continue
         for row in rows:
-            if row.terminal and row.pid:
-                native = next(
-                    (
-                        s
-                        for s in results.values()
-                        if s.agent == row.agent and s.pid == row.pid and s.cwd == row.cwd
-                    ),
-                    None,
-                )
-                if native:
-                    row = replace(row, uid=native.uid)
-            previous = results.get(row.id)
-            if previous:
-                if previous.cwd != row.cwd or previous.terminal or not row.terminal:
-                    ambiguous.add(row.id)
-                    continue
-                state = previous.state if previous.state != "unknown" else row.state
-                if row.state == "needs_input":
-                    state = "needs_input"
-                row = replace(
-                    previous,
-                    terminal=row.terminal,
-                    transcript=row.transcript,
-                    title=row.title or previous.title,
-                    state=state,
-                    updated=row.updated or previous.updated,
-                )
-            results[row.id] = row
-    if ambiguous:
-        warnings.append("Skipped ambiguous sessions with duplicate IDs or conflicting directories.")
-        for key in ambiguous:
-            results.pop(key)
-    return list(results.values()), warnings
+            # Only Herdr's synthetic IDs need a native identity from the foreground PID.
+            if row.terminal and row.terminal.adapter == "herdr" and row.pid:
+                matches = {
+                    s.uid
+                    for group in groups.values()
+                    for s in group
+                    if not s.terminal
+                    and s.agent == row.agent
+                    and s.pid == row.pid
+                    and s.cwd == row.cwd
+                }
+                if len(matches) == 1:
+                    row = replace(row, uid=matches.pop())
+            groups.setdefault(row.id, []).append(row)
+
+    results = []
+    for group in groups.values():
+        session = merge_reports(group, roots)
+        if session is not None:
+            results.append(session)
+    if len(results) != len(groups):
+        warnings.append("Skipped session IDs reported in conflicting projects.")
+    return results, warnings
 
 
 class Sessions:
@@ -106,7 +143,7 @@ class Sessions:
         self.direct = Direct(roots)
 
     def external(self) -> tuple[dict[str, tuple[Live, Path]], list[str]]:
-        rows, warnings = discover(self.adapter)
+        rows, warnings = discover(self.adapter, self.roots)
         pids, managed = self.direct.identities()
         results = {}
         for row in rows + hooks.discover():

@@ -97,11 +97,81 @@ class AgentTests(unittest.TestCase):
             ]:
                 with self.assertRaises(ValueError):
                     self.hub.resolve(invalid)
+        with patch("agent_remote_mcp.cmux.active_rows", return_value=[self.row, self.row]):
+            session, _ = self.hub.resolve("codex/" + UID)
+            self.assertEqual(cmux.target(session), SURFACE)
+
+    def test_claude_native_root_and_cmux_subdirectory_share_one_inbox(self):
+        native = Live("claude", UID, self.root, "Review", "idle", pid=42)
+        subdir = self.root / "docs/design"
+        subdir.mkdir(parents=True)
+        row = {**self.row, "agent": "claude", "cwd": str(subdir), "pid": 42, "workspace": "Work"}
+        original = {
+            "sender_surface_id": SENDER,
+            "recipient_surface_id": SURFACE,
+            "id": "ab123456-test",
+            "state": "read",
+        }
         with (
-            patch("agent_remote_mcp.cmux.active_rows", return_value=[self.row, self.row]),
-            self.assertRaises(ValueError),
+            patch("agent_remote_mcp.sessions.claude_sessions", return_value=[native]),
+            patch("agent_remote_mcp.cmux.active_rows", return_value=[row]),
+            patch("agent_remote_mcp.cmux.rpc", return_value=INPUT),
+            patch(
+                "agent_remote_mcp.cmux.cmux",
+                side_effect=[{"messages": [original]}, {"messages": []}],
+            ),
         ):
-            self.hub.resolve("codex/" + UID)
+            self.assertEqual(cmux.discover()[0].pid, native.pid)
+            rows, warnings = self.hub.list_sessions(False)
+            self.assertEqual(warnings, [])
+            self.assertEqual([s["id"] for s in rows], [native.id])
+            details = self.hub.read(native.id, 1, False, "ab123456")
+            self.assertEqual(details["project"], self.root.name)
+            self.assertEqual(details["directory"], ".")
+            self.assertEqual(details["workspace"], "Work")
+            self.assertEqual(details["delivery"], "read")
+            self.assertTrue(details["can_send"])
+
+    def test_unique_native_pid_picks_exact_surface_for_duplicate_conversation(self):
+        native = Live("claude", UID, self.root, "Review", "working", pid=42)
+        correct = {**self.row, "agent": "claude", "pid": 42}
+        other = {**correct, "surface_id": str(uuid4()), "pid": 43, "updated_at": "2030"}
+        with (
+            patch("agent_remote_mcp.sessions.claude_sessions", return_value=[native, native]),
+            patch("agent_remote_mcp.cmux.active_rows") as registry,
+            patch("agent_remote_mcp.cmux.rpc", return_value=INPUT),
+            patch("agent_remote_mcp.cmux.shutil.which", return_value="/bin/agent-msg"),
+            patch(
+                "agent_remote_mcp.cmux.run", return_value="sent 12345678 to agent: queued"
+            ) as send,
+        ):
+            for rows in ([other, correct], [correct, other]):
+                registry.return_value = rows
+                self.hub.send(native.id, "hello")
+                send.assert_called_once_with("agent-msg", SURFACE, "-", stdin="hello")
+                send.reset_mock()
+            registry.side_effect = [[correct, other], [other]]
+            with self.assertRaisesRegex(ValueError, "terminal changed"):
+                self.hub.send(native.id, "race")
+            send.assert_not_called()
+
+    def test_distinct_surfaces_without_a_unique_process_are_not_controllable(self):
+        other = {**self.row, "surface_id": str(uuid4())}
+        with patch("agent_remote_mcp.cmux.active_rows", return_value=[self.row, other]):
+            (row,), _ = self.hub.list_sessions(False)
+            self.assertFalse(row["can_send"] or row["can_interrupt"] or row["has_screen"])
+            with self.assertRaises(ValueError):
+                self.hub.send(row["id"], "ambiguous")
+
+    def test_cmux_pid_does_not_override_an_explicit_session_id(self):
+        native = Live("claude", str(uuid4()), self.root, "Review", "idle", pid=42)
+        row = {**self.row, "agent": "claude", "pid": 42}
+        with (
+            patch("agent_remote_mcp.sessions.claude_sessions", return_value=[native]),
+            patch("agent_remote_mcp.cmux.active_rows", return_value=[row]),
+        ):
+            self.assertFalse(self.hub.resolve(native.id)[0].can_send)
+            self.assertEqual(cmux.target(self.hub.resolve("claude/" + UID)[0]), SURFACE)
 
     def test_legacy_names_and_busy_state(self):
         state_file = self.home / ".cache/agent-msg/agy" / f"{SURFACE}.json"

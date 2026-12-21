@@ -152,6 +152,29 @@ class ExistingTests(unittest.TestCase):
             row["cwd"] = str(self.home)
             self.assertFalse(hub.resolve(self.native.id)[0].can_send)
 
+    def test_native_duplicates_and_terminal_subdirectories_respect_project_boundaries(self):
+        subdir = self.root / "docs"
+        subdir.mkdir()
+        terminal = replace(self.native, cwd=subdir, terminal=self.term, state="needs_input")
+        hub = Sessions(self.roots, "cmux")
+        with (
+            patch("agent_remote_mcp.sessions.claude_sessions", return_value=[self.native] * 2),
+            patch("agent_remote_mcp.cmux.discover", return_value=[terminal]),
+        ):
+            self.assertEqual(discover(None), ([self.native], []))
+            self.assertEqual(live_projects("cmux"), [self.root])
+            merged, root = hub.resolve(self.native.id)
+            self.assertEqual(root, self.root)
+            self.assertEqual(merged.state, "needs_input")
+            self.assertFalse(merged.can_send)
+            (subdir / ".git").mkdir()
+            hub.roots[subdir.name] = subdir
+            rows, warnings = hub.list_sessions(False)
+            self.assertFalse(rows)
+            self.assertIn("conflicting projects", warnings[0])
+            with self.assertRaises(ValueError):
+                hub.read(self.native.id, 1, True, None)
+
     def test_herdr_rejects_busy_blocked_unready_or_own_terminal(self):
         for status in ["working", "blocked", "unknown", "done", "idle"]:
             row = {

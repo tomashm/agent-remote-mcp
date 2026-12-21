@@ -26,12 +26,107 @@ READ = {
     "list_projects",
     "list_sessions",
     "read_session",
+    "wait_for_session",
     "list_files",
     "read_file",
     "git_status",
     "search_code",
 }
 WRITE = {"send_message", "spawn_agent", "interrupt_session"}
+
+
+class WaitTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.backend = Sessions({})
+        self.server = build_server(self.backend, read_only=True)
+        self.snapshot = {
+            "id": "claude/one",
+            "agent": "claude",
+            "project": "sample",
+            "directory": ".",
+            "title": "job",
+            "state": "working",
+            "updated": None,
+            "can_send": True,
+            "can_interrupt": True,
+            "has_screen": True,
+            "replies": [{"text": "earlier"}],
+        }
+
+    async def wait(self, **options):
+        result = await self.server.call_tool(
+            "wait_for_session", {"session_id": "claude/one", **options}
+        )
+        assert isinstance(result, tuple)
+        return result[1]
+
+    async def test_new_reply_or_state_returns_full_read_only_details(self):
+        for update, fields in [
+            ({"state": "idle"}, ["state"]),
+            ({"state": "needs_input"}, ["state"]),
+            ({"state": "failed", "error": "failed"}, ["state"]),
+            ({"replies": [{"text": "new"}]}, ["replies"]),
+            ({"state": "idle", "replies": [{"text": "new"}]}, ["state", "replies"]),
+        ]:
+            with (
+                self.subTest(update=update),
+                patch.object(
+                    self.backend, "read", side_effect=[self.snapshot.copy(), self.snapshot | update]
+                ),
+                patch("agent_remote_mcp.server.asyncio.sleep"),
+            ):
+                result = await self.wait()
+                self.assertEqual(result["changed"], fields)
+                self.assertEqual(result["previous_state"], "working")
+                self.assertFalse(result["timed_out"])
+                self.assertEqual(result["state"], update.get("state", "working"))
+                expected = "new" if "replies" in fields else "earlier"
+                self.assertEqual(result["replies"][-1]["text"], expected)
+                self.assertFalse(result["can_send"] or result["can_interrupt"])
+                self.assertIsNone(result["screen"])
+
+    async def test_direct_reply_arriving_before_or_during_wait(self):
+        answered = self.snapshot | {"direct_replies": [{"text": "done"}], "delivery": "read"}
+        for earlier in ([], [self.snapshot.copy(), self.snapshot | {"delivery": "read"}]):
+            with (
+                patch.object(self.backend, "read", side_effect=[*earlier, answered.copy()]) as read,
+                patch("agent_remote_mcp.server.asyncio.sleep"),
+            ):
+                result = await self.wait(message_id="abcd1234")
+                self.assertEqual(result["changed"], ["direct_replies"])
+                self.assertEqual(result["direct_replies"][0]["text"], "done")
+                self.assertEqual(read.call_count, len(earlier) + 1)
+                for call in read.call_args_list:
+                    self.assertEqual(call.args, ("claude/one", 2, False, "abcd1234"))
+
+    async def test_timeout_returns_latest_snapshot_and_does_not_block_other_calls(self):
+        with patch.object(
+            self.backend,
+            "read",
+            side_effect=[self.snapshot.copy(), self.snapshot | {"updated": "later"}],
+        ):
+            start = time.monotonic()
+            waiting = asyncio.create_task(self.wait(timeout_seconds=1))
+            await asyncio.sleep(0.05)
+            await self.server.call_tool("list_projects", {})
+            self.assertFalse(waiting.done())
+            result = await waiting
+            self.assertGreaterEqual(time.monotonic() - start, 0.95)
+            self.assertTrue(result["timed_out"])
+            self.assertEqual(result["changed"], [])
+            self.assertEqual(result["updated"], "later")
+            self.assertEqual(result["replies"][0]["text"], "earlier")
+
+    async def test_cancellation_stops_waiting(self):
+        with patch.object(self.backend, "read", return_value=self.snapshot.copy()) as read:
+            waiting = asyncio.create_task(self.wait())
+            async with asyncio.timeout(2):
+                while not read.called:
+                    await asyncio.sleep(0.01)
+            waiting.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiting
+            self.assertEqual(read.call_count, 1)
 
 
 class KeyTests(unittest.TestCase):
@@ -189,6 +284,11 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(rows["count"], 1)
                     self.assertEqual(rows["sessions"][0]["latest"]["text"], "continued continue")
                     await call("send_message", session_id=sid, text="busy")
+                    waiting = await call("wait_for_session", session_id=sid, timeout_seconds=1)
+                    self.assertTrue(waiting["timed_out"])
+                    self.assertEqual(waiting["state"], "working")
+                    self.assertEqual(waiting["changed"], [])
+                    self.assertTrue(waiting["can_interrupt"])
                     self.assertTrue(
                         (await call("interrupt_session", session_id=sid))["interrupt_requested"]
                     )
@@ -207,6 +307,10 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
             await client.initialize()
             result = await client.list_tools()
             self.assertEqual({t.name for t in result.tools}, READ)
+            for tool in result.tools:
+                assert tool.annotations is not None
+                self.assertIs(tool.annotations.readOnlyHint, True)
+                self.assertIs(tool.annotations.destructiveHint, False)
             result = await client.call_tool("list_projects", {})
             self.assertFalse(result.isError)
             self.assertIn("projects", result.structuredContent or {})
@@ -303,15 +407,18 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual({t.name for t in tools}, READ | WRITE)
                     for tool in tools:
                         self.assertIsNotNone(tool.outputSchema)
-                        self.assertEqual(
-                            tool.annotations and tool.annotations.readOnlyHint, tool.name in READ
-                        )
+                        assert tool.annotations is not None
+                        self.assertIs(tool.annotations.readOnlyHint, tool.name in READ)
+                        self.assertIs(tool.annotations.destructiveHint, tool.name in WRITE)
                     projects = await client.call_tool("list_projects", {})
                     self.assertFalse(projects.isError)
                     self.assertIn("sample", str(projects.structuredContent))
                     for name, args in [
                         ("read_file", {"project": "unknown", "path": "a"}),
                         ("read_session", {"session_id": "abc", "replies": 500}),
+                        ("wait_for_session", {"session_id": "abc", "timeout_seconds": 0}),
+                        ("wait_for_session", {"session_id": "abc", "timeout_seconds": 51}),
+                        ("wait_for_session", {"session_id": "abc", "message_id": "bad"}),
                         ("spawn_agent", {"project": "sample", "agent": "shell", "task": "echo hi"}),
                         ("spawn_agent", {"project": "unknown", "agent": "codex", "task": "hello"}),
                     ]:

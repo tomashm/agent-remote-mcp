@@ -8,7 +8,7 @@ Talk to Claude Code, Codex and [agy](https://antigravity.google/docs/cli/headles
 >
 > Start Claude Code in the same checkout to review the failing test.
 
-Agent Remote MCP runs the native CLIs. Add cmux or Herdr to reach interactive sessions already open in those terminals. All three use the same seven inspection tools and three optional control tools.
+Agent Remote MCP runs the native CLIs. Add cmux or Herdr to reach interactive sessions already open in those terminals. All three use the same eight inspection tools and three optional control tools.
 
 ## Install
 
@@ -57,7 +57,7 @@ Run one configuration. The default stays native even inside a terminal multiplex
 
 - `--project /path/to/repo` selects a directory. Repeat for more projects. Names must be unique. The default is the current directory.
 - `--live` adds projects with active sessions under `~/projects` at startup. The server uses the nearest Git root or the exact directory outside Git. Hook reports alone never add a project.
-- `--read-only` exposes seven inspection tools. This is the default for `--online` and `--vpn`. Session replies, code and terminal output can still contain secrets.
+- `--read-only` exposes eight inspection tools. This is the default for `--online` and `--vpn`. Session replies, code and terminal output can still contain secrets.
 - `--allow-control` enables sending, interrupting and launching agents over HTTP with a separate key. Keep the project list small.
 
 ### How control works
@@ -143,10 +143,15 @@ The server accepts a private IPv4, shared CGNAT or IPv6 ULA address. It cannot t
 | `list_projects` | Get allowed project names and Git availability. |
 | `list_sessions` | Filter by project, agent or state. Set `previews` for a briefing. Check `can_send`, `can_interrupt` and `has_screen`. |
 | `read_session` | Get recent replies. Request `include_screen` for a terminal view or pass a `message_id` returned by a send. Output marked `terminal` can include prompts. |
+| `wait_for_session` | Wait for a reply or state change by exact session ID or launch ID. Pass an optional `message_id` and a `timeout_seconds` value from 1 to 50 (default 30). |
 | `list_files`, `search_code`, `read_file`, `git_status` | Find tracked paths, search literal text, read current lines and inspect changes. |
 | `spawn_agent` | Start `claude`, `codex` or `agy` in a project. Use the returned `launch_id` as the session ID. |
-| `send_message` | Give one session a follow-up. A queued message can take time. Check `read_session` for the result. |
+| `send_message` | Give one session a follow-up. Use the returned `message_id` with `wait_for_session` when available. |
 | `interrupt_session` | Request cancellation of a running turn. Check its subsequent state. |
+
+For example, ask “Wait up to 30 seconds for Claude Code to answer and tell me if it needs a decision.” One call returns the usual `read_session` details with `previous_state`, `changed` and `timed_out`. A matching direct reply returns immediately, even if it arrived before the call. Without a message ID, the wait starts from the current replies and state. A timeout leaves the session running.
+
+All eight inspection tools declare `readOnlyHint: true` and `destructiveHint: false`. The [client controls approval](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities). Keep confirmation enabled for sending, launching and interrupting.
 
 ## Access and privacy
 
@@ -154,9 +159,9 @@ The server generates a separate random 256-bit key per access level in `~/.confi
 
 | Server mode | Key command | Access |
 | --- | --- | --- |
-| Plain local `serve` | `agent-remote key` | All ten tools on loopback only |
-| `--read-only`, including the remote default | `agent-remote key --read-only` | Seven inspection tools |
-| `--allow-control` | `agent-remote key --allow-control` | All ten tools |
+| Plain local `serve` | `agent-remote key` | All eleven tools on loopback only |
+| `--read-only`, including the remote default | `agent-remote key --read-only` | Eight inspection tools |
+| `--allow-control` | `agent-remote key --allow-control` | All eleven tools |
 
 Anyone with the matching key and a route to the server can use its tools. Keys persist across restarts and apply to all servers at the same access level under your OS account. Use a personal connector and keep confirmation enabled for control tools. On macOS, append `| pbcopy` to keep secrets out of terminal history.
 

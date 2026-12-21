@@ -233,7 +233,7 @@ class SharingTests(unittest.TestCase):
                     )
                     self.assertEqual(result.headers["cache-control"], "no-store")
                     self.assertEqual(
-                        len(result.json()["result"]["tools"]), 7 if access is Access.READ else 10
+                        len(result.json()["result"]["tools"]), 8 if access is Access.READ else 11
                     )
                     return json.loads((self.project / "args").read_text())
                 time.sleep(0.03)

@@ -20,7 +20,11 @@ agent-remote doctor
 agent-remote serve
 ```
 
-The server listens on `http://127.0.0.1:8377/mcp`. It requires a private key. Ctrl-C stops the server and its active CLI turns. For an MCP client on the same machine, you can also use stdio.
+`agent-remote serve` listens only on this computer at `http://127.0.0.1:8377/mcp`. HTTP requests require an API key. Ctrl-C stops the server and its active CLI turns.
+
+For [Claude on iPhone](#claude-voice-on-iphone), keep the server running and use `agent-remote share` in a second terminal to get a temporary public HTTPS URL. No VPN is required. A private VPN between the computer and phone alone won't work because [Anthropic makes the connection](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+
+An MCP client on this computer can also start the server directly over stdio. This option needs no tunnel or API key.
 
 ```json
 {
@@ -65,14 +69,18 @@ cmux uses `agent-msg` when available and falls back to `cmux agent message` when
 
 ## Claude voice on iPhone
 
-[Claude voice mode](https://support.claude.com/en/articles/11101966-use-voice-mode) can use connected tools. [Web connectors](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities) connect from Anthropic's servers. They need an HTTPS route to your computer.
+[Claude voice mode](https://support.claude.com/en/articles/11101966-use-voice-mode) can use connected tools. For a personal web connector, [Anthropic needs HTTPS on port 443](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp). The tunnel handles that public port. The MCP server stays on loopback.
 
 1. Start `agent-remote serve --read-only` in the project. For interactive sessions add `--adapter cmux` or `--adapter herdr`.
 2. For a temporary test, install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) and run `agent-remote share` in a second terminal. This creates a public [Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) to the authenticated server. Append `/mcp` to the printed HTTPS URL.
 3. In Claude on the web, [add a personal custom connector](https://claude.com/docs/connectors/custom/add-unlisted) named Agent Remote MCP with that URL. Choose API key and send it as `X-API-Key`. On a Mac, copy the key with `agent-remote key | pbcopy`. If your dialog only offers request headers, enter that header there. Keep the key out of URLs and chats.
 4. Enable Agent Remote MCP in a chat on the same Claude account on iOS. Tap the waveform and ask which projects it sees. To delegate work, restart the server without `--read-only` and refresh the connector's tools.
 
-Ctrl-C in the tunnel terminal closes the public route. Its URL changes each time. For regular use, forward a stable HTTPS hostname to `127.0.0.1:8377`, set the upstream Host header to `127.0.0.1:8377` and preserve the API key header. The server uses Streamable HTTP with JSON responses.
+Ctrl-C in the tunnel terminal closes the public route. Its URL changes each time.
+
+For a stable URL, use a named Cloudflare Tunnel or [Tailscale Funnel](https://tailscale.com/docs/use-cases/application-testing/share-local-dev-server-with-internet) with a reverse proxy. Forward HTTPS on port 443 to `127.0.0.1:8377`, set the upstream Host header to `127.0.0.1:8377` and preserve the API key header. The server uses Streamable HTTP with JSON responses.
+
+[Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) and Nebula provide private network access. They work for a client that connects directly through that network. Anthropic's cloud service is outside it.
 
 [OpenAI lists custom MCP connections as web-only](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt). Use Claude for this custom connector on iPhone.
 

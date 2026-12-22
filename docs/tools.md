@@ -1,0 +1,32 @@
+# MCP tools
+
+Read-only connections expose eight inspection tools. [Enable control](oauth.md#enable-control) to launch, message or interrupt agents. The notification tool also requires a configured destination.
+
+## Inspection
+
+| Tool | Purpose |
+| --- | --- |
+| `list_projects` | Get allowed project names and Git availability. |
+| `list_sessions` | Filter by project, agent or state. Set `previews` for a briefing. Check `can_send`, `can_interrupt` and `has_screen`. |
+| `read_session` | Get recent replies. Request `include_screen` for a terminal view or pass a `message_id` returned by a send. Output marked `terminal` can include prompts. |
+| `wait_for_session` | Wait for a reply or state change by exact session ID or launch ID. Pass an optional `message_id` and a `timeout_seconds` value from 1 to 50 (default 30). |
+| `list_files`, `search_code`, `read_file`, `git_status` | Find tracked paths, search literal text, read current lines and inspect changes. |
+
+## Actions
+
+| Tool | Purpose |
+| --- | --- |
+| `spawn_agent` | Start `claude`, `codex` or `agy` in a project. Use the returned `launch_id` as the session ID. |
+| `send_message` | Give one session a follow-up. Use the returned `message_id` with `wait_for_session` when available. |
+| `interrupt_session` | Request cancellation of a running turn. Check its subsequent state. |
+| `notify_when_done` | Request one [completion alert](notifications.md) by session ID or launch ID. Pass a `message_id` from `send_message` to follow a specific message. |
+
+## Waiting for a reply
+
+For example, ask “Wait up to 30 seconds for Claude Code to answer and tell me if it needs a decision.” One call returns the usual `read_session` details with `previous_state`, `changed` and `timed_out`. A matching direct reply returns immediately, even if it arrived before the call. Without a message ID, the wait starts from the current replies and state. A timeout leaves the session running.
+
+If cmux or its inbox is unavailable, `wait_for_session` follows new replies and state changes while the session remains readable. Only `direct_replies` confirms an answer to the specific message. An unknown session or a message from a different sender still produces an error.
+
+All eight inspection tools declare `readOnlyHint: true` and `destructiveHint: false`. The [client controls approval](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities). Keep confirmation enabled for sending, launching, interrupting and requesting alerts.
+
+[Projects and adapters](adapters.md) · [Quick start](../README.md)

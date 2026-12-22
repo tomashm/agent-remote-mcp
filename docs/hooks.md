@@ -40,3 +40,5 @@ Use [Antigravity CLI hooks](https://antigravity.google/docs/hooks/?tab=cli) in `
 The hook reads one event on stdin and returns no instructions or approval decisions. It stores the agent and conversation ID in the filename and the working directory, event name and transcript path in a private file under `~/.cache/agent-remote-mcp`. It discards prompt and tool payloads.
 
 Select the project explicitly with `--project`. Reports are labeled `(last hook)`. They can outlive a closed terminal. The server ignores reports older than 24 hours and removes a Codex report on `SessionEnd`. A live session with the same ID takes priority. The hook never adds a project to `--live` or grants permission to send a message.
+
+[Projects and adapters](adapters.md) · [Quick start](../README.md)

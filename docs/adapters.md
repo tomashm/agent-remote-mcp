@@ -1,0 +1,54 @@
+# Projects and terminal adapters
+
+Run the server from a project you trust. For remote access, use the [fixed URL setup](../README.md#quick-start-with-a-fixed-url) first.
+
+## Select projects
+
+- `--project /path/to/repo` selects a directory. Repeat for more projects. Names must be unique. The default is the current directory.
+- `--live` adds projects with active sessions under `~/projects` at startup. The server uses the nearest Git root or the exact directory outside Git. Hook reports alone never add a project.
+- `--read-only` exposes eight inspection tools. This is the default for `--online` and `--vpn`. Session replies, code and terminal output can still contain secrets.
+- `--allow-control` enables sending, interrupting and launching agents over HTTP with a separate key. Keep the project list small.
+
+## Choose an adapter
+
+| Option | Available sessions |
+| --- | --- |
+| Native (default) | Background turns, active Claude Code sessions, loaded local Codex threads and optional hook reports. |
+| `--adapter cmux` | Native support plus [cmux](https://cmux.com/) terminals. |
+| `--adapter herdr` | Native support plus [Herdr](https://herdr.dev/) agent panes. Start inside Herdr. |
+
+Use one adapter at a time. Native support stays on. You can use the same project and adapter flags with `doctor` and `stdio`.
+
+## Launch agents
+
+This example [enables control](oauth.md#enable-control) in cmux for the current project.
+
+```sh
+agent-remote serve --online --allow-control --adapter cmux
+```
+
+With `--adapter cmux` or `--adapter herdr`, `spawn_agent` opens a new workspace in the selected project without moving focus. It waits for the agent to register on that terminal and returns the same ID as `list_sessions`. Use it to send a follow-up during a turn, read the screen, wait for replies or request a notification. Interactive sessions stay in the terminal when the server restarts.
+
+The server uses background turns in native mode or when it cannot reach the selected adapter before launch. It keeps the last five replies in memory and uses the conversation ID for follow-ups between turns. Background handles last until the server stops.
+
+| Agent | Background turns | Interactive sessions |
+| --- | --- | --- |
+| Claude Code | `claude -p` and `--resume` | [`claude agents --json`](https://code.claude.com/docs/en/agent-view) supplies status. Visible replies come from local transcripts. Use a terminal adapter to send or interrupt. |
+| Codex | `codex exec --json` and `exec resume` | The [local app server](https://developers.openai.com/codex/app-server/) supplies loaded threads, replies and interrupts. Messages go through `codex queue`. Standalone terminals can report state through hooks or use an adapter. |
+| agy | Native JSON streams and `--conversation` | Optional hooks report state and transcript paths. A terminal adapter can send or interrupt. |
+
+Agent Remote MCP checks the live target before sending. Once it requests a workspace, it never resubmits the task automatically. If the launch times out, check the terminal for local prompts and [check session status before retrying](troubleshooting.md#sessions-or-tools-are-missing).
+
+## cmux
+
+You can run `--adapter cmux` from a regular terminal or a launchd job. The server checks common CLI install locations and lets cmux discover its socket, respecting `CMUX_SOCKET_PATH` and your socket access settings. Run `agent-remote doctor --adapter cmux` in the same environment to check connectivity.
+
+cmux uses `agent-msg` when available and falls back to `cmux agent message` when the helper is absent. Delivery depends on the receiving agent's hooks. See [optional hook setup](hooks.md).
+
+Outside cmux, the first message to a cmux session opens an unfocused workspace named `Agent Remote MCP Inbox` for replies. The server saves only its workspace and surface IDs in `~/.cache/agent-remote-mcp/cmux-inbox` with permissions `600`. Reading or waiting never opens a workspace.
+
+## Herdr
+
+Herdr uses `agent start` in the new workspace and `agent prompt` for the task and follow-ups. It accepts messages while an agent is working if the terminal is ready for input. A blocked prompt needs local attention. Herdr has no cmux inbox, so use the session ID alone to wait for a reply or request a notification.
+
+[Spawn flags](spawn.md) · [MCP tools](tools.md) · [Troubleshooting](troubleshooting.md)

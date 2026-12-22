@@ -1,0 +1,25 @@
+# Flags for spawned agents
+
+By default the server adds no extra arguments. To set per-agent flags, create `~/.config/agent-remote-mcp/spawn.toml` with permissions `600`. Restart `serve` or `stdio` after editing it. Read-only servers ignore this file.
+
+```toml
+[claude]
+extra_args = ["--model", "sonnet"]
+skip_permissions = false
+
+[codex]
+extra_args = ["--sandbox", "workspace-write"]
+
+[agy]
+extra_args = ["--effort", "medium"]
+```
+
+Each array item is one literal argument. Leave prompt input, output format, working directory and resume IDs to the server. Flags apply to interactive launches and background turns, including resumed background turns. Existing terminals keep their own settings. MCP clients cannot supply or override these flags.
+
+Keep secrets out of arguments. The initial task for an interactive cmux session can be visible to local process monitors.
+
+## Permission checks
+
+Use `skip_permissions = true` only in an isolated environment. Every control client can start agents with these permissions. [Claude Code](https://code.claude.com/docs/en/cli-reference) and [agy](https://antigravity.google/docs/cli/headless/) receive `--dangerously-skip-permissions`. [Codex](https://developers.openai.com/codex/cli/reference/) receives `--dangerously-bypass-approvals-and-sandbox`, which also disables sandboxing. Remove any conflicting `--sandbox` setting first.
+
+[Projects and adapters](adapters.md) · [Access and privacy](oauth.md#access-and-privacy)

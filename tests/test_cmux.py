@@ -352,6 +352,52 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(details["delivery"], "read")
             self.assertTrue(details["can_send"])
 
+    def test_existing_session_in_nested_project_requires_native_and_foreground_match(self):
+        parent = self.home / "workspace"
+        child = parent / "repository"
+        (child / ".git").mkdir(parents=True)
+        hub = Sessions({p.name: p for p in (parent, child)}, "cmux")
+        native = Live("claude", UID, parent, "Review", "idle", pid=42)
+        row = {
+            **self.row,
+            "agent": "claude",
+            "pid": 42,
+            "tty": "pts/3",
+            "workspace_id": WORKSPACE,
+            "launch_backed": True,
+            "launch_working_directory": str(parent),
+            "cwd": str(child),
+        }
+        with (
+            patch("agent_remote_mcp.sessions.claude_sessions", return_value=[native]) as reports,
+            patch.object(cmux, "active_rows", return_value=[row]),
+            patch.object(cmux, "foreground_pid", return_value=42) as foreground,
+            patch.object(cmux, "rpc", return_value={**INPUT, "agent": False}),
+        ):
+            (listed,), warnings = hub.list_sessions(False)
+            self.assertEqual(warnings, [])
+            self.assertEqual((listed["id"], listed["project"]), (native.id, parent.name))
+            self.assertTrue(listed["can_send"])
+            self.assertEqual(hub.read(native.id, 1, False, None)["directory"], ".")
+            foreground.assert_called_with("pts/3", "claude")
+            marker = cmux.workspace_marker(WORKSPACE)
+            assert marker
+            self.assertFalse(marker.exists())
+
+            for pid in (None, 43):
+                foreground.return_value = pid
+                rows, warnings = hub.list_sessions(False)
+                self.assertEqual(rows, [])
+                self.assertIn("conflicting projects", warnings[0])
+            foreground.return_value = 42
+            with self.assertRaises(ValueError):
+                Sessions({parent.name: parent}, "cmux").resolve(native.id)
+            reports.return_value = [native, replace(native, pid=43)]
+            with self.assertRaises(ValueError):
+                hub.resolve(native.id)
+            reports.return_value = []
+            self.assertEqual(hub.resolve(native.id)[1], child)
+
     def test_spawned_session_keeps_its_launch_project_inside_a_selected_repository(self):
         parent = self.home / "workspace"
         child = parent / "repository"

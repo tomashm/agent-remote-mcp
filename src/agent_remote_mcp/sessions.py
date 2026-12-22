@@ -56,9 +56,7 @@ def merge_reports(rows: list[Live], roots: dict[str, Path] | None) -> Live | Non
     terminals = [r for r in rows if r.terminal]
     if roots and len(terminals) == 1:
         terminal = terminals[0]
-        launch = cmux.launch_root(terminal, roots)
-        if launch and all(r.pid == terminal.pid and r.cwd == launch for r in native):
-            # Only reconcile the same process. A resumed conversation can have multiple PIDs.
+        if launch := cmux.launch_root(terminal, roots, native):
             terminals = [replace(terminal, cwd=launch)]
             rows = native + terminals
     if len(rows) == 1:

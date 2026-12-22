@@ -72,6 +72,7 @@ class Terminal:
     launch_cwd: Path | None = None
     tty: str | None = None
     recovered: bool = False
+    workspace_id: str | None = None
 
 
 @dataclass(frozen=True)

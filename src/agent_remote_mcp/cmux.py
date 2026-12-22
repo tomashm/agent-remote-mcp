@@ -10,6 +10,7 @@ import stat
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -38,18 +39,27 @@ def workspace_marker(workspace_id: object) -> Path | None:
     return Path.home() / ".cache/agent-remote-mcp/cmux-workspaces" / uid if uid else None
 
 
-def launch_root(session: Live, roots: dict[str, Path]) -> Path | None:
-    """Keep a server launch anchored when the terminal enters a selected subproject."""
-    launch = session.terminal.launch_cwd if session.terminal else None
+def launch_root(session: Live, roots: dict[str, Path], native: Sequence[Live] = ()) -> Path | None:
+    """Keep a verified launch anchored when the terminal enters a selected subproject."""
+    terminal = session.terminal
+    if not terminal or terminal.adapter != "cmux" or not session.pid:
+        return None
+    launch = terminal.launch_cwd
     if (
         not launch
-        or not session.pid
         or roots.get(launch.name) != launch
         or launch not in session.cwd.parents
+        or any(r.pid != session.pid or r.cwd != launch for r in native)
     ):
         return None
     current = project_root(roots, session.cwd)
-    return launch if current and current != launch else None
+    marker = workspace_marker(terminal.workspace_id)
+    if not current or current == launch or not marker:
+        return None
+    # For pre-existing workspaces, verify the native process is still on this terminal.
+    if marker.is_file() or (native and foreground_pid(terminal.tty, session.agent) == session.pid):
+        return launch
+    return None
 
 
 def spawn(
@@ -277,15 +287,12 @@ def discover() -> list[Live]:
             continue
         pid = row.get("pid")
         launch = row.get("launch_working_directory")
-        marker = workspace_marker(row.get("workspace_id"))
         launch_cwd = None
         if (
             row.get("launch_backed") is True
-            and row.get("active_for_surface")
+            and row.get("active_for_surface") is True
             and isinstance(launch, str)
             and Path(launch).is_absolute()
-            and marker
-            and marker.is_file()
         ):
             launch_cwd = Path(launch).resolve()
         terminal = Terminal(
@@ -297,6 +304,7 @@ def discover() -> list[Live]:
             launch_cwd,
             tty=row.get("tty"),
             recovered=row.get("stored_pid_exists") is False,
+            workspace_id=uuid(row.get("workspace_id")),
         )
         results.append(
             Live(

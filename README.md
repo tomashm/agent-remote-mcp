@@ -34,6 +34,12 @@ Choose OAuth with automatic registration (DCR). Leave the client ID and secret b
 
 Enable the connector in a chat and ask “Which sessions need my input?”
 
+## Interactive sessions with cmux or Herdr
+
+By default, `spawn_agent` starts agents in the background. With [cmux or Herdr](docs/adapters.md#choose-an-adapter), it opens interactive sessions where you can send messages, wait for replies and run [slash commands](docs/tools.md#slash-commands) like `/rename Demo` when the agent is idle.
+
+[Enable control](docs/oauth.md#enable-control) and add `--adapter cmux` or `--adapter herdr` to your server command. For Herdr, start the server inside Herdr.
+
 ## Security
 
 Online access starts read-only. Code and replies can contain secrets. Only approve connections you started. Keep keys out of chats and URLs.

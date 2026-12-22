@@ -8,6 +8,7 @@ import socket
 import stat
 import sys
 from contextlib import suppress
+from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from ipaddress import ip_address, ip_network
 from pathlib import Path
@@ -29,6 +30,17 @@ PRIVATE = tuple(
     for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
 )
 QUICK_URL = re.compile(rb"https://([a-z0-9-]{1,63}\.trycloudflare\.com)(?=[\s/|\"']|$)")
+CLOUDFLARED_CONFIG = Path(__file__).with_name("cloudflared.yml")
+
+
+@dataclass(frozen=True)
+class NamedTunnel:
+    hostname: str
+    credentials: Path
+
+
+def cloudflare_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("TUNNEL_")}
 
 
 def vpn_address(value: str) -> str:
@@ -131,8 +143,7 @@ def private_file(path: Path) -> Path:
 
 
 def cloudflare_command(port: int, token_file: Path | None) -> list[str]:
-    config = Path(__file__).with_name("cloudflared.yml")
-    args = ["cloudflared", "tunnel", "--config", str(config)]
+    args = ["cloudflared", "tunnel", "--config", str(CLOUDFLARED_CONFIG)]
     if token_file is not None:
         # A remotely managed tunnel gets its origin and Host header from Cloudflare.
         return [*args, "run", "--token-file", str(private_file(token_file))]
@@ -151,14 +162,21 @@ def tunnel_ready(port: int) -> bool:
         conn.close()
 
 
-async def share_named(port: int, access: Access, credentials: Path, hostname: str) -> None:
-    """Expose only MCP and the configured OAuth origin's public paths."""
-    validate_hostname(hostname)
-    path = private_file(credentials)
+def tunnel_id(path: Path) -> UUID:
+    path = private_file(path)
     try:
-        tunnel_id = UUID(str(json.loads(path.read_bytes())["TunnelID"]))
+        return UUID(str(json.loads(path.read_bytes())["TunnelID"]))
     except (KeyError, TypeError, ValueError):
         raise ValueError("Expected a Cloudflare tunnel credentials JSON file.") from None
+
+
+async def share_named(
+    port: int, access: Access, credentials: Path, hostname: str, *, watch_origin: bool = True
+) -> None:
+    """Expose only MCP and the configured OAuth origin's public paths."""
+    validate_hostname(hostname)
+    path = credentials.expanduser().absolute()
+    identifier = tunnel_id(path)
     target = authority("127.0.0.1", port)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -174,7 +192,7 @@ async def share_named(port: int, access: Access, credentials: Path, hostname: st
             r"\.well-known/oauth-(authorization-server|protected-resource(/mcp)?))$"
         )
     config = {
-        "tunnel": str(tunnel_id),
+        "tunnel": str(identifier),
         "credentials-file": str(path),
         "metrics": authority("127.0.0.1", metrics),
         "no-autoupdate": True,
@@ -193,7 +211,13 @@ async def share_named(port: int, access: Access, credentials: Path, hostname: st
         file.flush()
         command = ["cloudflared", "tunnel", "--config", file.name, "run"]
         await run_tunnel(
-            port, access, command, named=True, watch_origin=True, metrics=metrics, hostname=hostname
+            port,
+            access,
+            command,
+            named=True,
+            watch_origin=watch_origin,
+            metrics=metrics,
+            hostname=hostname,
         )
 
 
@@ -258,11 +282,10 @@ async def run_tunnel(
     hostname: str | None = None,
 ) -> None:
     await asyncio.to_thread(check_local, port, access)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("TUNNEL_")}
     try:
         process = await asyncio.create_subprocess_exec(
             *command,
-            env=env,
+            env=cloudflare_env(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -281,15 +304,16 @@ async def run_tunnel(
             flush=True,
         )
         failures = 0
-        while watch_origin and not logs.done():
+        while (watch_origin or metrics is not None) and not logs.done():
             done, _ = await asyncio.wait([logs], timeout=3)
             if not done:
                 # A separate share command must not keep publishing a recycled port.
-                await asyncio.to_thread(check_local, port, access)
+                if watch_origin:
+                    await asyncio.to_thread(check_local, port, access)
                 if metrics is not None:
                     failures = 0 if await asyncio.to_thread(tunnel_ready, metrics) else failures + 1
                     if failures >= 20:
-                        raise ValueError("Tunnel offline for 20 checks. Restart the share command.")
+                        raise ValueError("Tunnel offline for 20 checks. Restart the tunnel.")
         await logs
         code = await process.wait()
         if code:
@@ -309,14 +333,24 @@ async def run_tunnel(
 
 
 async def serve_online(
-    server: "uvicorn.Server", port: int, token_file: Path | None, access: Access
+    server: "uvicorn.Server",
+    port: int,
+    token_file: Path | None,
+    access: Access,
+    *,
+    named: NamedTunnel | None = None,
 ) -> None:
     async def tunnel() -> None:
         # A port already held by another process must never be shared on a failed startup.
         while not server.started:
             await asyncio.sleep(0.05)
         try:
-            await share(port, token_file, access, watch_origin=False)
+            if named:
+                await share_named(
+                    port, access, named.credentials, named.hostname, watch_origin=False
+                )
+            else:
+                await share(port, token_file, access, watch_origin=False)
         finally:
             server.should_exit = True
 

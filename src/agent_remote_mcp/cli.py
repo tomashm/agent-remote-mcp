@@ -75,6 +75,21 @@ def permissions(command: argparse.ArgumentParser) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="agent-remote", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    setup = commands.add_parser(
+        "setup", help="Set up a persistent Cloudflare URL for serve --online"
+    )
+    setup.add_argument("hostname", nargs="?", help="Unused hostname on your Cloudflare domain.")
+    setup.add_argument(
+        "--origin-cert",
+        type=Path,
+        metavar="FILE",
+        help="Use a private cloudflared cert.pem for this domain instead of signing in.",
+    )
+    setup.add_argument(
+        "--repair",
+        action="store_true",
+        help="Reapply the DNS route for the saved tunnel without overwriting existing records.",
+    )
     clients = commands.add_parser("oauth-clients", help="List approved OAuth clients or revoke one")
     clients.add_argument(
         "--revoke", metavar="CLIENT_ID", help="Forget the client and invalidate its tokens."
@@ -133,7 +148,7 @@ def main() -> None:
             access.add_argument(
                 "--online",
                 action="store_true",
-                help="Start a public Cloudflare Tunnel. The HTTPS URL is temporary by default.",
+                help="Use the fixed Cloudflare URL from setup, or a temporary one before setup.",
             )
             access.add_argument(
                 "--vpn",
@@ -166,6 +181,11 @@ def main() -> None:
             return
         signal.signal(signal.SIGTERM, terminate)
         signal.signal(signal.SIGHUP, terminate)
+        if args.command == "setup":
+            from .setup import setup as configure_tunnel
+
+            configure_tunnel(args.hostname, args.origin_cert, args.repair)
+            return
         if args.command == "share":
             mode = args.access or Access.READ
             if args.tunnel_credentials is not None or args.hostname is not None:
@@ -177,6 +197,13 @@ def main() -> None:
             else:
                 asyncio.run(share(args.port, args.tunnel_token_file, mode))
             return
+        named = None
+        if args.command == "serve" and args.online and not args.tunnel_token_file:
+            from .setup import saved_tunnel
+
+            named = saved_tunnel()
+            if named:
+                args.oauth_hostname = named.hostname
         paths = args.project + (live_projects(args.adapter) if args.live else [])
         if args.live and not paths:
             parser.error("No live projects under ~/projects. Specify --project.")
@@ -259,7 +286,7 @@ def main() -> None:
         )
         http = uvicorn.Server(config)
         if args.online:
-            asyncio.run(serve_online(http, args.port, args.tunnel_token_file, mode))
+            asyncio.run(serve_online(http, args.port, args.tunnel_token_file, mode, named=named))
         else:
             http.run()
     except KeyboardInterrupt:

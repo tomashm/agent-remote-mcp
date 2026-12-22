@@ -1,7 +1,9 @@
 import asyncio
 import base64
+import hashlib
 import json
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -13,6 +15,7 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import uvicorn
@@ -140,6 +143,33 @@ def stopped(*args):
 
 signal.signal(signal.SIGTERM,stopped)
 assert not any(key.startswith("TUNNEL_") for key in os.environ)
+if any(op in sys.argv for op in ("login", "create", "route")):
+    assert sys.argv[1:3] == ["tunnel", "--config"]
+    assert Path(sys.argv[3]).name == "cloudflared.yml"
+    op = sys.argv[4] if sys.argv[4] == "login" else sys.argv[6]
+    with (Path(__file__).parent / "steps").open("a") as steps:
+        print(op, file=steps)
+    if op == "login":
+        if os.getenv("LOGIN_FAILED"):
+            sys.exit(1)
+        cert = Path.home() / ".cloudflared/cert.pem"
+        cert.parent.mkdir()
+        cert.write_text("test-secret")
+        sys.exit(0)
+    assert sys.argv[4] == "--origincert" and Path(sys.argv[5]).is_file()
+    print("private tunnel log", file=sys.stderr)
+    identifier = "86904e90-e882-4267-8a14-614cb24779a7"
+    if op == "create":
+        assert sys.argv[7] == "--credentials-file"
+        with Path(sys.argv[8]).open("x") as credentials:
+            json.dump({"TunnelID": identifier, "TunnelSecret":"test-secret"}, credentials)
+    else:
+        assert sys.argv[6:-1] == ["route","dns",identifier]
+        if os.getenv("DNS_CONFLICT"):
+            sys.exit(1)
+        host = sys.argv[-1] + (".wrong.example" if os.getenv("WRONG_ZONE") else "")
+        print("Added CNAME",host,"which will route to this tunnel", file=sys.stderr)
+    sys.exit(0)
 Path("args").write_text(json.dumps(sys.argv[1:]))
 print("private tunnel log",file=sys.stderr)
 if os.getenv("FAIL"):
@@ -255,6 +285,197 @@ class SharingTests(unittest.TestCase):
                 self.assertFalse((self.project / "args").exists())
                 return server
         self.fail("Local server did not start")
+
+    def configure(self, *options, answer="", success=True):
+        result = subprocess.run(
+            [sys.executable, "-m", "agent_remote_mcp.cli", "setup", *options],
+            input=answer,
+            env=self.env,
+            cwd=self.project,
+            timeout=8,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode == 0, success, result.stdout)
+        self.assertNotIn("Traceback", result.stdout)
+        self.assertNotIn("private tunnel log", result.stdout)
+        self.assertNotIn("test-secret", result.stdout)
+        return result.stdout
+
+    def test_setup_once_and_serve_twice_with_the_same_oauth_url(self):
+        output = self.configure(answer="MCP.Example.com\n")
+        self.assertIn("https://mcp.example.com/mcp", output)
+        self.assertIn("agent-remote serve --online", output)
+        folder = self.home / ".config/agent-remote-mcp/cloudflare"
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual({p.name for p in folder.iterdir()}, {"hostname", "credentials.json"})
+        for p in folder.iterdir():
+            self.assertEqual(p.stat().st_mode & 0o077, 0)
+        self.assertEqual(list(self.project.iterdir()), [])
+        self.assertFalse((self.home / ".cloudflared").exists())
+        self.configure()
+        self.configure("mcp.example.com")
+        self.assertEqual(
+            (self.home / "steps").read_text().splitlines(), ["login", "create", "route"]
+        )
+        for access in [Access.READ, Access.CONTROL]:
+            flags = [] if access is Access.READ else ["--allow-control"]
+            proc = self.cli("serve", "--online", *flags)
+            args = self.ready(proc, access)
+            config = json.loads((self.project / "config").read_text())
+            self.assertEqual(config["credentials-file"], str(folder / "credentials.json"))
+            self.assertEqual(config["tunnel"], "86904e90-e882-4267-8a14-614cb24779a7")
+            ingress, fallback = config["ingress"]
+            self.assertEqual(ingress["hostname"], "mcp.example.com")
+            self.assertEqual(fallback, {"service": "http_status:404"})
+            self.assertRegex("/login", ingress["path"])
+            self.assertNotRegex("/private", ingress["path"])
+            with httpx.Client(base_url=f"http://127.0.0.1:{self.port}", trust_env=False) as client:
+                self.assertEqual(client.get("/mcp").status_code, 401)
+                self.assertEqual(
+                    client.get("/.well-known/oauth-authorization-server").json()["issuer"],
+                    "https://mcp.example.com/",
+                )
+            output = self.stop(proc)
+            self.assertEqual(proc.returncode, 0, output)
+            self.assertIn("https://mcp.example.com/mcp", output)
+            self.assertNotIn("trycloudflare", output)
+            self.assertNotIn("test-secret", output)
+            self.assertFalse(Path(args[2]).exists())
+            (self.project / "stopped").unlink()
+            (self.project / "ready").unlink()
+        self.assertEqual(
+            (self.home / "steps").read_text().splitlines(), ["login", "create", "route"]
+        )
+
+    def test_oauth_tool_discovery_survives_a_process_restart(self):
+        hostname = "mcp.example.com"
+        origin = "https://" + hostname
+        resource = origin + "/mcp"
+        callback = "https://chatgpt.com/connector_platform_oauth_redirect"
+        first = self.local_server("--oauth-hostname", hostname)
+        key = (self.home / ".config/agent-remote-mcp/read-only-key").read_text().strip()
+        with httpx.Client(base_url=f"http://127.0.0.1:{self.port}", trust_env=False) as client:
+            registration = client.post(
+                "/register",
+                json={
+                    "redirect_uris": [callback],
+                    "token_endpoint_auth_method": "none",
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "client_name": "Test client",
+                },
+            )
+            client_id = registration.json()["client_id"]
+            verifier = secrets.token_urlsafe(48)
+            challenge = (
+                base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+                .decode()
+                .rstrip("=")
+            )
+            authorization = client.get(
+                "/authorize",
+                params={
+                    "client_id": client_id,
+                    "response_type": "code",
+                    "redirect_uri": callback,
+                    "resource": resource,
+                    "code_challenge_method": "S256",
+                    "code_challenge": challenge,
+                    "scope": "mcp:read",
+                    "state": "test",
+                },
+            )
+            handle = parse_qs(urlsplit(authorization.headers["location"]).query)["request"][0]
+            approved = client.post(
+                "/login",
+                headers={"Origin": origin, "Cookie": f"__Host-agent-remote={handle}"},
+                data={"request": handle, "key": key, "decision": "approve"},
+            )
+            code = parse_qs(urlsplit(approved.headers["location"]).query)["code"][0]
+            grant = client.post(
+                "/token",
+                data={
+                    "client_id": client_id,
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "resource": resource,
+                    "code_verifier": verifier,
+                    "redirect_uri": callback,
+                },
+            ).json()
+
+            def tools(token):
+                response = client.post(
+                    "/mcp",
+                    headers={
+                        "Authorization": "Bearer " + token,
+                        "Accept": "application/json, text/event-stream",
+                    },
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                )
+                self.assertEqual(response.status_code, 200)
+                return response.json()["result"]["tools"]
+
+            before = tools(grant["access_token"])
+            self.assertEqual(len(before), 8)
+            self.stop(first)
+            self.local_server("--oauth-hostname", hostname)
+            self.assertEqual(tools(grant["access_token"]), before)
+            refreshed = client.post(
+                "/token",
+                data={
+                    "client_id": client_id,
+                    "grant_type": "refresh_token",
+                    "resource": resource,
+                    "refresh_token": grant["refresh_token"],
+                },
+            ).json()
+            self.assertEqual(tools(refreshed["access_token"]), before)
+            self.assertNotEqual(refreshed["refresh_token"], grant["refresh_token"])
+
+    def test_setup_resumes_after_dns_error_and_never_falls_back_to_quick(self):
+        self.env["TUNNEL_FORCE_PROVISIONING_DNS"] = "true"
+        self.env["DNS_CONFLICT"] = "1"
+        self.assertIn("Cannot route", self.configure("taken.example.com", success=False))
+        proc = self.cli("serve", "--online")
+        self.assertIn("Incomplete Cloudflare setup", proc.communicate(timeout=7)[0])
+        self.assertFalse((self.project / "args").exists())
+        del self.env["DNS_CONFLICT"]
+        self.configure("new.example.com", "--origin-cert", str(self.token))
+        self.configure("--repair", "--origin-cert", str(self.token))
+        self.assertEqual(
+            (self.home / "steps").read_text().splitlines(),
+            ["login", "create", "route", "route", "route"],
+        )
+        self.env["WRONG_ZONE"] = "1"
+        self.assertIn("did not confirm", self.configure("other.example.com", success=False))
+        self.assertIn("https://new.example.com/mcp", self.configure())
+
+    def test_setup_checks_private_files_before_publication(self):
+        for host in ("https://mcp.example.com/mcp", "*.example.com", "example.com", "127.0.0.1"):
+            self.configure(host, success=False)
+        self.token.chmod(0o644)
+        self.configure("mcp.example.com", "--origin-cert", str(self.token), success=False)
+        self.assertFalse((self.home / "steps").exists())
+        self.configure("mcp.example.com")
+        folder = self.home / ".config/agent-remote-mcp/cloudflare"
+        credentials = folder / "credentials.json"
+        credentials.chmod(0o644)
+        self.assertIn("private", self.cli("serve", "--online").communicate(timeout=7)[0])
+        credentials.unlink()
+        credentials.symlink_to(self.token)
+        self.assertIn("private", self.cli("serve", "--online").communicate(timeout=7)[0])
+        self.assertFalse((self.project / "args").exists())
+        self.local_server()
+
+    def test_setup_login_failure_stops_before_tunnel_creation(self):
+        self.env["LOGIN_FAILED"] = "1"
+        self.assertIn("login failed", self.configure("mcp.example.com", success=False))
+        self.assertEqual((self.home / "steps").read_text().splitlines(), ["login"])
+        self.stub.unlink()
+        self.assertIn("Install cloudflared", self.configure("mcp.example.com", success=False))
 
     def test_stopping_share_leaves_existing_server_running(self):
         server = self.local_server("--read-only")

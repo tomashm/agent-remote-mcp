@@ -19,11 +19,24 @@ uv tool install --python 3.13 git+https://github.com/tomashm/agent-remote-mcp.gi
 agent-remote doctor
 ```
 
+## Quick start with a fixed URL
+
+Install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) and pick an unused subdomain on a domain you manage in Cloudflare. Run these commands from your project.
+
+```sh
+agent-remote setup
+agent-remote serve --online
+```
+
+Enter a hostname such as `mcp.example.com` and authorize its domain in the browser. Setup creates a dedicated tunnel and DNS record. When you see `Ready`, [connect ChatGPT or Claude with OAuth](#connect-with-oauth) using the printed HTTPS URL. Run `agent-remote key --read-only` in a separate terminal and enter the key only on your server's approval page.
+
+Ctrl-C stops both processes. Next time, run only `agent-remote serve --online`. The URL stays the same. Add `--allow-control` and approve with the control key if you want to send messages, interrupt sessions or start agents.
+
 ## Choose a connection
 
 | Client | Command |
 | --- | --- |
-| [ChatGPT or Claude with OAuth](#connect-with-oauth) | `agent-remote serve --oauth-hostname mcp.example.com` with a named HTTPS tunnel |
+| [ChatGPT or Claude with OAuth](#connect-with-oauth) | [Set up a fixed URL](#quick-start-with-a-fixed-url), then `agent-remote serve --online` |
 | [Claude on iPhone](#claude-voice-on-iphone) or another hosted client | `agent-remote serve --online` |
 | Client on this computer | `agent-remote serve` |
 | Client on your [Tailscale](#private-vpn) network | `agent-remote serve --vpn tailscale` |
@@ -106,15 +119,15 @@ Use `skip_permissions = true` only in an isolated environment. Every control cli
 1. Install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) on the computer. Run `agent-remote serve --online` in your project. Add `--adapter cmux` or `--adapter herdr` for interactive sessions.
 2. Wait for `Ready` and open the printed `Add to Claude` link. It fills in the server URL and the name `Agent Remote MCP`. The link contains no key. If you [add the connector manually](https://claude.com/docs/connectors/custom/add-unlisted) by pasting the public URL, Claude may suggest the tunnel hostname as the name.
 3. Choose API key and send it as `Authorization: Bearer` or `X-API-Key`. On a Mac, copy the key with `agent-remote key --read-only | pbcopy`. Paste it into Claude’s API key field. Keep keys out of URLs and chats.
-4. Enable the connector in a chat on the same Claude account on iOS. Tap the waveform and ask which projects it sees. To delegate work, restart with `--online --allow-control`. Copy the control key with `agent-remote key --allow-control | pbcopy`, update the key and URL in Claude and refresh the tools.
+4. Enable the connector in a chat on the same Claude account on iOS. Tap the waveform and ask which projects it sees. To delegate work, restart with `--online --allow-control`. Copy the control key with `agent-remote key --allow-control | pbcopy`, update the key in Claude and refresh the tools. Update the URL too if you use a Quick Tunnel.
 
-The default [Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) needs no account or domain. Each start gets a new address. The CLI checks for an authentication challenge over HTTPS without sending your key. It shuts the Quick Tunnel down if the check fails after retries.
+Without setup, `serve --online` starts a [Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) that needs no account or domain. Each start gets a new address. The CLI checks for an authentication challenge over HTTPS without sending your key. It shuts the Quick Tunnel down if the check fails after retries.
 
 To share an existing `agent-remote serve --read-only` server, run `agent-remote share` in another terminal. For control, specify `--allow-control` on both commands. `share` refuses a plain local server or a permissions mismatch. Ctrl-C in the second terminal closes only the tunnel.
 
 ## Connect with OAuth
 
-Use a dedicated, stable HTTPS hostname. The MCP Python SDK handles OAuth in the server process. No extra service is required. For a [locally managed Cloudflare Tunnel](#manage-the-tunnel-locally), run these commands in separate terminals with your hostname and credentials file.
+The [quick start](#quick-start-with-a-fixed-url) enables OAuth automatically. Skip to step 1 if you used it. If you already manage a [local Cloudflare Tunnel](#manage-the-tunnel-locally), you can run these commands in separate terminals with your hostname and credentials file.
 
 ```sh
 agent-remote serve --oauth-hostname mcp.example.com --read-only
@@ -129,17 +142,22 @@ Replace `--read-only` with `--allow-control` on both commands for agent control.
 3. Start the connection. Check the hostname, requesting app and permissions on the approval page. On macOS, run `agent-remote key --read-only | pbcopy` or `agent-remote key --allow-control | pbcopy` for the selected mode. Paste the key only into the password field on your server. Never put it in a URL, chat or OAuth client secret field.
 4. Approve and try “List my coding sessions.” Existing API key clients can keep using their current headers.
 
-Access tokens expire after 15 minutes. Refresh tokens rotate on use and expire 30 days after sign-in. Reusing an old refresh token ends that client's grant. Each client has one active grant. Run `agent-remote oauth-clients` to list approvals and `agent-remote oauth-clients --revoke CLIENT_ID` to remove one registration and its tokens. Rotating the server key also invalidates OAuth tokens for that access level. Keep `~/.config/agent-remote-mcp/oauth.sqlite3` private (mode `600`). It holds client registrations, including client secrets for confidential clients, and hashes of issued tokens.
+Restarting the server keeps existing OAuth approvals. Use the same OS account, HTTPS hostname, access level and key. Your local port can change. Access tokens expire after 15 minutes. Refresh tokens rotate on use and expire 30 days after sign-in. Reusing an old refresh token ends that client's grant. Each client has one active grant. Run `agent-remote oauth-clients` to list approvals and `agent-remote oauth-clients --revoke CLIENT_ID` to remove one registration and its tokens. Rotating the server key also invalidates OAuth tokens for that access level. Keep `~/.config/agent-remote-mcp/oauth.sqlite3` private (mode `600`). It holds client registrations, including client secrets for confidential clients, and hashes of issued tokens.
 
 ### Server icon
 
 The first entry in `serverInfo.icons` embeds a 64 px PNG so clients can display it without a separate download. With `--oauth-hostname`, the server also advertises 32, 192 and 512 px PNGs on the configured HTTPS origin. Browsers can load the public icons across origins without credentials. If your client lets you upload a logo, use the [512 px PNG](src/agent_remote_mcp/icons/icon-512.png).
 
-Named tunnels include the public icons automatically when OAuth is enabled. Restart both `serve` and `share` after upgrading. If you manage your own HTTPS proxy, allow GET and HEAD for `/icon.svg`, `/icon-32.png`, `/icon-64.png`, `/icon-192.png`, `/icon-512.png`, `/favicon.ico` and `/apple-touch-icon.png`.
+Named tunnels include the public icons automatically when OAuth is enabled. After upgrading, restart `serve --online` or both processes if you run `serve` and `share` separately. If you manage your own HTTPS proxy, allow GET and HEAD for `/icon.svg`, `/icon-32.png`, `/icon-64.png`, `/icon-192.png`, `/icon-512.png`, `/favicon.ico` and `/apple-touch-icon.png`.
 
 ### Stable Cloudflare URL
 
-A [named tunnel](https://developers.cloudflare.com/tunnel/concepts/) keeps the same address across restarts. Use a dedicated hostname and choose where to manage the tunnel.
+A [named tunnel](https://developers.cloudflare.com/tunnel/concepts/) keeps the same address across restarts. The [quick start](#quick-start-with-a-fixed-url) manages one tunnel on this computer. You can also give the hostname on the command line with `agent-remote setup mcp.example.com`.
+
+- Repeating setup for the same hostname reuses the saved configuration. If DNS setup failed, retry with an unused name. Use `agent-remote setup --repair` to recreate a missing record. Setup never requests a DNS overwrite. Switching names leaves the previous DNS record in Cloudflare.
+- Setup uses [cloudflared login](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/create-local-tunnel/) in a temporary directory. Select the domain that owns the hostname. To use an existing account certificate for this domain, pass `--origin-cert ~/.cloudflared/cert.pem` to setup.
+- Keep `~/.config/agent-remote-mcp/cloudflare/` private. It contains the hostname and `credentials.json` for running the tunnel. A login certificate created during setup is discarded. Back up the tunnel credentials outside your projects.
+- Plain `serve`, VPN, stdio and standalone `share` ignore the saved tunnel. An explicit `--tunnel-token-file` overrides it. An incomplete setup stops `serve --online` before it publishes anything.
 
 #### Manage the tunnel locally
 
@@ -174,9 +192,9 @@ For a long-lived endpoint, protect the entire hostname with [Cloudflare Access](
 
 The computer must be awake to answer requests. Restarting a Quick Tunnel gives you a new URL and [Claude requires adding the connector again](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
 
-For automatic recovery, use a [locally managed tunnel](#manage-the-tunnel-locally) and configure a supervisor such as macOS [launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) to restart the `share` command when it exits. Start `serve` separately so a tunnel restart leaves local agent turns running.
+After sleep, restart `agent-remote serve --online` if the connection does not recover. A saved tunnel keeps its URL. For automatic recovery, use a [locally managed tunnel](#manage-the-tunnel-locally) and configure a supervisor such as macOS [launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) to restart the `share` command when it exits. Start `serve` separately so a tunnel restart leaves local agent turns running.
 
-`share --tunnel-credentials` checks the tunnel’s [local `/ready` endpoint](https://developers.cloudflare.com/api/tooling/tunnels/ready/) every three seconds. After 20 consecutive failed checks, it stops the tunnel and exits. Each new start verifies the local server’s authentication challenge and access level before sharing. Agent Remote MCP does not install a supervisor.
+Both the saved tunnel and `share --tunnel-credentials` check the tunnel’s [local `/ready` endpoint](https://developers.cloudflare.com/api/tooling/tunnels/ready/) every three seconds. After 20 consecutive failed checks, the command stops the tunnel and exits. Each new start verifies the local server’s authentication challenge and access level before sharing. Agent Remote MCP does not install a supervisor.
 
 ### Private VPN
 

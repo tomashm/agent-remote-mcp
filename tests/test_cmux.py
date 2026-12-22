@@ -352,6 +352,76 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(details["delivery"], "read")
             self.assertTrue(details["can_send"])
 
+    def test_spawned_session_keeps_its_launch_project_inside_a_selected_repository(self):
+        parent = self.home / "workspace"
+        child = parent / "repository"
+        (child / ".git").mkdir(parents=True)
+        roots = {p.name: p for p in (parent, child)}
+        native = Live("claude", UID, parent, "Tests", "idle", pid=42)
+        row = {
+            **self.row,
+            "agent": "claude",
+            "pid": 42,
+            "workspace_id": WORKSPACE,
+            "launch_backed": True,
+            "launch_working_directory": str(parent),
+            "cwd": str(parent),
+        }
+
+        def rpc(method, **params):
+            if method == "system.ping":
+                return {"pong": True}
+            if method == "workspace.create":
+                return {"surface_id": SURFACE, "workspace_id": WORKSPACE}
+            self.assertEqual(method, "surface.input_state")
+            return INPUT
+
+        with (
+            patch("agent_remote_mcp.sessions.claude_sessions", return_value=[native]) as reports,
+            patch.object(cmux, "active_rows", return_value=[row]),
+            patch.object(cmux, "rpc", side_effect=rpc),
+            patch.object(cmux.shutil, "which", return_value="/bin/agent-msg"),
+            patch.object(cmux, "run", return_value="sent 12345678 to agent: queued") as send,
+        ):
+            hub = Sessions(roots, "cmux")
+            launch = hub.spawn(parent.name, "claude", "test")
+            sid = launch["launch_id"]
+            self.assertEqual(sid, native.id)
+            row["cwd"] = str(child)
+            for server in (hub, Sessions(roots, "cmux")):
+                (listed,), warnings = server.list_sessions(False)
+                self.assertEqual(warnings, [])
+                self.assertEqual(listed["id"], sid)
+                self.assertEqual(listed["project"], parent.name)
+                self.assertTrue(listed["can_send"])
+                self.assertEqual(server.read(sid, 1, False, None)["directory"], ".")
+            server.send(sid, "continue")
+            send.assert_called_once_with("agent-msg", UID, "-", stdin="continue", extra_env=None)
+
+            # A terminal can enter the repository before the first registration poll.
+            reports.return_value = []
+            self.assertEqual(hub.spawn(parent.name, "claude", "test")["project"], parent.name)
+            self.assertEqual(hub.resolve(sid)[1], parent)
+            reports.return_value = [native]
+            for change in (
+                {"pid": 43},
+                {"pid": None},
+                {"workspace_id": str(uuid4())},
+                {"launch_working_directory": str(child)},
+                {"launch_backed": False},
+                {"cwd": str(self.root)},
+                {"cwd": str(parent / "unselected")},
+            ):
+                with (
+                    self.subTest(change=change),
+                    patch.dict(row, change),
+                    self.assertRaises(ValueError),
+                ):
+                    hub.send(sid, "ambiguous")
+            with self.assertRaises(ValueError):
+                Sessions({parent.name: parent}, "cmux").send(sid, "outside scope")
+            send.assert_called_once()
+
     def test_unique_native_pid_picks_exact_surface_for_duplicate_conversation(self):
         native = Live("claude", UID, self.root, "Review", "working", pid=42)
         correct = {**self.row, "agent": "claude", "pid": 42}

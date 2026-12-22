@@ -69,6 +69,7 @@ class Terminal:
     workspace: str
     can_prompt: bool
     own: bool = False
+    launch_cwd: Path | None = None
 
 
 @dataclass(frozen=True)

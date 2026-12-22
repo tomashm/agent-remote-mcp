@@ -52,6 +52,15 @@ def claude_sessions() -> list[Live]:
 
 def merge_reports(rows: list[Live], roots: dict[str, Path] | None) -> Live | None:
     """Combine reports for one exact agent and conversation inside one project."""
+    native = [r for r in rows if not r.terminal]
+    terminals = [r for r in rows if r.terminal]
+    if roots and len(terminals) == 1:
+        terminal = terminals[0]
+        launch = cmux.launch_root(terminal, roots)
+        if launch and all(r.pid == terminal.pid and r.cwd == launch for r in native):
+            # Only reconcile the same process. A resumed conversation can have multiple PIDs.
+            terminals = [replace(terminal, cwd=launch)]
+            rows = native + terminals
     if len(rows) == 1:
         return rows[0]
     directories = {row.cwd for row in rows}
@@ -67,8 +76,6 @@ def merge_reports(rows: list[Live], roots: dict[str, Path] | None) -> Live | Non
         if None in projects or len(projects) != 1:
             return None
 
-    native = [r for r in rows if not r.terminal]
-    terminals = [r for r in rows if r.terminal]
     pids = {r.pid for r in native if r.pid}
     if pids and any(r.pid for r in terminals):
         terminals = [r for r in terminals if r.pid in pids]
@@ -152,7 +159,7 @@ class Sessions:
             raise ValueError("The server is shutting down.")
         flags = self.direct.spawn_args.get(agent, ())
         if self.adapter == "cmux":
-            session = cmux.spawn(root, agent, task, flags)
+            session = cmux.spawn(root, agent, task, flags, self.roots)
             if session is not None:
                 return {**describe(session, root), "launch_id": session.id}
         elif self.adapter == "herdr":

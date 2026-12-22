@@ -11,10 +11,21 @@ import sys
 import tempfile
 import time
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from .backend import AGENTS, Agent, Live, State, Terminal, timestamp, uuid, visible_prompt
+from .backend import (
+    AGENTS,
+    Agent,
+    Live,
+    State,
+    Terminal,
+    project_root,
+    timestamp,
+    uuid,
+    visible_prompt,
+)
 from .local import cmux, cmux_path, rpc, run
 
 
@@ -27,7 +38,23 @@ def workspace_marker(workspace_id: object) -> Path | None:
     return Path.home() / ".cache/agent-remote-mcp/cmux-workspaces" / uid if uid else None
 
 
-def spawn(root: Path, agent: Agent, task: str, extra_args: tuple[str, ...]) -> Live | None:
+def launch_root(session: Live, roots: dict[str, Path]) -> Path | None:
+    """Keep a server launch anchored when the terminal enters a selected subproject."""
+    launch = session.terminal.launch_cwd if session.terminal else None
+    if (
+        not launch
+        or not session.pid
+        or roots.get(launch.name) != launch
+        or launch not in session.cwd.parents
+    ):
+        return None
+    current = project_root(roots, session.cwd)
+    return launch if current and current != launch else None
+
+
+def spawn(
+    root: Path, agent: Agent, task: str, extra_args: tuple[str, ...], roots: dict[str, Path]
+) -> Live | None:
     """Only fall back before submitting a workspace creation request."""
     try:
         if rpc("system.ping").get("pong") is not True:
@@ -56,6 +83,12 @@ def spawn(root: Path, agent: Agent, task: str, extra_args: tuple[str, ...]) -> L
         surface = workspace.get("surface_id")
         if not isinstance(surface, str) or not uuid(surface):
             raise ValueError("Missing launch surface. Check cmux before retrying.")
+        marker = workspace_marker(workspace.get("workspace_id"))
+        if marker:
+            # Remember only the workspace ID. cmux supplies the per-session launch path.
+            with suppress(OSError):
+                marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                marker.touch(mode=0o600, exist_ok=False)
 
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -72,15 +105,9 @@ def spawn(root: Path, agent: Agent, task: str, extra_args: tuple[str, ...]) -> L
                 "Agent not registered. Check the new cmux workspace for local prompts "
                 "and list sessions before retrying."
             )
-    if row.agent != agent or row.cwd != root:
+    if row.agent != agent or (row.cwd != root and launch_root(row, roots) != root):
         raise ValueError("Unexpected agent or project. Check cmux before retrying.")
-    marker = workspace_marker(workspace.get("workspace_id"))
-    if marker:
-        # Without a local record, only the tab will follow future renames.
-        with suppress(OSError):
-            marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            marker.touch(mode=0o600, exist_ok=False)
-    return row
+    return replace(row, cwd=root)
 
 
 def external_inbox(*, create: bool) -> dict[str, str]:
@@ -173,7 +200,12 @@ def active_rows() -> list[dict]:
         if not row.get("stored_pid_exists") or surface not in tabs or surface in found:
             continue
         ws, tab = tabs[surface]
-        found[surface] = {**row, "workspace": ws.get("title"), "title": tab.get("title")}
+        found[surface] = {
+            **row,
+            "workspace_id": ws.get("id"),
+            "workspace": ws.get("title"),
+            "title": tab.get("title"),
+        }
     return list(found.values())
 
 
@@ -189,12 +221,25 @@ def discover() -> list[Live]:
         if not cwd.is_absolute():
             continue
         pid = row.get("pid")
+        launch = row.get("launch_working_directory")
+        marker = workspace_marker(row.get("workspace_id"))
+        launch_cwd = None
+        if (
+            row.get("launch_backed") is True
+            and row.get("active_for_surface")
+            and isinstance(launch, str)
+            and Path(launch).is_absolute()
+            and marker
+            and marker.is_file()
+        ):
+            launch_cwd = Path(launch).resolve()
         terminal = Terminal(
             "cmux",
             surface,
             (row.get("workspace") or "")[:100],
             True,
             surface == os.environ.get("CMUX_SURFACE_ID"),
+            launch_cwd,
         )
         results.append(
             Live(

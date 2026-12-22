@@ -1,10 +1,14 @@
 # Agent Remote MCP
 
-Agent Remote MCP runs on your computer. Use Claude or ChatGPT on your phone to read code and check on Claude Code, Codex and agy. [Enable control](docs/oauth.md#enable-control) to message, interrupt or launch agents.
+When you’re away from your desk, talk to your coding agents in voice mode on the Claude or ChatGPT mobile app.
+
+Agent Remote MCP runs on your computer. Read code and check on Claude Code, Codex and agy. [Enable control](docs/oauth.md#enable-control) to message, interrupt or launch agents.
 
 ## Quick start with a fixed URL
 
 You need macOS or Linux, Git, [uv](https://docs.astral.sh/uv/getting-started/installation/), [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) and a domain on Cloudflare.
+
+If your MCP client can reach your computer over a private network, you can use [Tailscale or another VPN](docs/vpn.md) instead of Cloudflare.
 
 1. Sign in to your coding CLI. Run these commands from the project you want to share.
 

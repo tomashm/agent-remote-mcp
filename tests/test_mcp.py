@@ -21,6 +21,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from test_direct import install_stubs
 
 from agent_remote_mcp.backend import Live, Terminal
+from agent_remote_mcp.config import SKIP_PERMISSIONS
 from agent_remote_mcp.http import Access, authenticated, load_key
 from agent_remote_mcp.notifications import Command, Config, Notifications
 from agent_remote_mcp.server import build_server
@@ -41,6 +42,37 @@ WRITE = {"send_message", "spawn_agent", "interrupt_session"}
 
 
 class InteractiveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_control_hints_require_all_agents_and_are_per_server(self):
+        hub = Sessions({})
+        config = Config(notifiers=[Command(type="command", argv=["/bin/echo"])])
+        notifications = Notifications(hub, config)
+
+        async def tools():
+            server = build_server(hub, notifications=notifications)
+            return {t.name: t for t in await server.list_tools()}
+
+        defaults = await tools()
+        for name in WRITE:
+            self.assertTrue(defaults[name].annotations.destructiveHint)
+            self.assertIn("double-check", defaults[name].description)
+        flags = {agent: (flag,) for agent, flag in SKIP_PERMISSIONS.items()}
+        for missing in flags:
+            hub.direct.spawn_args = {a: args for a, args in flags.items() if a != missing}
+            self.assertEqual(await tools(), defaults)
+
+        hub.direct.spawn_args = {**flags, "codex": ("--yolo",)}
+        enabled = await tools()
+        for name in READ | {"notify_when_done"}:
+            self.assertEqual(enabled[name], defaults[name])
+        for name in WRITE:
+            annotations = enabled[name].annotations
+            self.assertIs(annotations.destructiveHint, False)
+            self.assertIs(annotations.readOnlyHint, False)
+            self.assertIs(annotations.idempotentHint, False)
+            self.assertIs(annotations.openWorldHint, True)
+        hub.direct.spawn_args = {}
+        self.assertEqual(await tools(), defaults)
+
     async def test_cmux_launch_id_works_across_tools(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         hub = Sessions({root.name: root}, "cmux")
@@ -414,6 +446,11 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             await client.initialize()
             tools = {t.name: t for t in (await client.list_tools()).tools}
+            for name in WRITE:
+                annotations = tools[name].annotations
+                assert annotations is not None
+                self.assertIs(annotations.destructiveHint, False)
+                self.assertIs(annotations.readOnlyHint, False)
             self.assertEqual(
                 set(tools["spawn_agent"].inputSchema["properties"]), {"project", "agent", "task"}
             )

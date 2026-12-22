@@ -11,14 +11,12 @@ from pydantic import BaseModel, Field
 from . import SERVER_NAME, projects
 from .backend import Agent, State, validate_prompt
 from .branding import server_icons
+from .config import SKIP_PERMISSIONS, skips_permissions
 from .http import ORIGINS
 from .notifications import Notifications
 from .sessions import Sessions
 
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
-WRITE = ToolAnnotations(
-    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
-)
 MessageID = Annotated[str, Field(pattern="^[a-fA-F0-9]{8}$")]
 type Change = Literal["state", "replies", "direct_replies"]
 
@@ -273,13 +271,23 @@ def build_server(
             configured on this computer. Watches end when the server stops."""
             return await asyncio.to_thread(notifications.watch, session_id, message_id)
 
-    @server.tool(annotations=WRITE)
+    # One annotation applies to every agent a client can target with this tool.
+    skip_all = all(
+        skips_permissions(agent, backend.direct.spawn_args.get(agent, ()))
+        for agent in SKIP_PERMISSIONS
+    )
+    control = ToolAnnotations(
+        readOnlyHint=False, destructiveHint=not skip_all, idempotentHint=False, openWorldHint=True
+    )
+
+    @server.tool(annotations=control)
     async def send_message(
         session_id: str,
         text: Annotated[str, Field(min_length=1, max_length=8000)],
     ) -> Receipt:
-        """Delegate to one live agent by exact session ID. Can cause code changes. Never
-        approves prompts. Do not announce the send or repeat or summarize the message.
+        """Delegate to one live agent by exact session ID. Can cause code changes.
+        Before sending, double-check the target and message against the user's request.
+        Never approves prompts. Do not announce the send or repeat or summarize the message.
         Acknowledge briefly. A leading slash command such as /rename Demo goes directly
         to an idle cmux or Herdr agent. In cmux, /rename also names the tab and any
         single-tab workspace created by this server. Check the screen for the result.
@@ -287,7 +295,7 @@ def build_server(
         validate_prompt(text)
         return Receipt.model_validate(await asyncio.to_thread(backend.send, session_id, text))
 
-    @server.tool(annotations=WRITE)
+    @server.tool(annotations=control)
     async def spawn_agent(
         project: str,
         agent: Agent,
@@ -295,14 +303,16 @@ def build_server(
     ) -> Launch:
         """Start an agent in the selected checkout. With cmux or Herdr, opens an interactive
         workspace. Otherwise runs a background turn. Can incur usage and change files.
+        Before starting, double-check the project, agent and task against the user's request.
         Use launch_id to check, continue or interrupt. Check list_sessions before retrying."""
         validate_prompt(task)
         state = await asyncio.to_thread(backend.spawn, project, agent, task)
         return Launch.model_validate(state)
 
-    @server.tool(annotations=WRITE)
+    @server.tool(annotations=control)
     async def interrupt_session(session_id: str) -> dict[str, Any]:
-        """Stop a running turn when can_interrupt is true. Check state afterward."""
+        """Stop a running turn when can_interrupt is true. Before interrupting, double-check
+        that the user wants to stop this exact session's current turn. Check state afterward."""
         return await asyncio.to_thread(backend.interrupt, session_id)
 
     return server

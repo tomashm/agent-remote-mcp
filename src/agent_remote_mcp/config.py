@@ -39,6 +39,10 @@ SKIP_PERMISSIONS: dict[Agent, str] = {
 }
 
 
+def skips_permissions(agent: Agent, args: tuple[str, ...]) -> bool:
+    return SKIP_PERMISSIONS[agent] in args or (agent == "codex" and "--yolo" in args)
+
+
 def load_spawn_args() -> dict[Agent, tuple[str, ...]]:
     config = private_config("spawn", RootModel[dict[Agent, SpawnOptions]])
     result: dict[Agent, tuple[str, ...]] = {}
@@ -57,10 +61,9 @@ def load_spawn_args() -> dict[Agent, tuple[str, ...]]:
             "\0" in arg or arg.partition("=")[0] in reserved for arg in args
         ):
             raise ValueError(f"Invalid or reserved arguments in spawn.toml for {agent}.")
-        flag = SKIP_PERMISSIONS[agent]
-        bypass = flag in args or (agent == "codex" and "--yolo" in args)
+        bypass = skips_permissions(agent, args)
         if options.skip_permissions and not bypass:
-            args = (*args, flag)
+            args = (*args, SKIP_PERMISSIONS[agent])
         if options.skip_permissions or bypass:
             print(f"Warning: {agent} will skip permission checks.", file=sys.stderr)
         result[agent] = args

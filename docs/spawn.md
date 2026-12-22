@@ -22,4 +22,10 @@ Keep secrets out of arguments. The initial task for an interactive cmux session 
 
 Use `skip_permissions = true` only in an isolated environment. Every control client can start agents with these permissions. [Claude Code](https://code.claude.com/docs/en/cli-reference) and [agy](https://antigravity.google/docs/cli/headless/) receive `--dangerously-skip-permissions`. [Codex](https://developers.openai.com/codex/cli/reference/) receives `--dangerously-bypass-approvals-and-sandbox`, which also disables sandboxing. Remove any conflicting `--sandbox` setting first.
 
+## MCP approval prompts
+
+By default, `send_message`, `spawn_agent` and `interrupt_session` advertise `destructiveHint: true`. The server sets this hint to `false` only when all three agent types skip permission checks through `skip_permissions = true` or the equivalent flags above, including `--yolo` for Codex.
+
+This affects every control client, including actions on existing sessions. These tools can still change files, incur costs or stop work. They keep `readOnlyHint: false`. After restarting, refresh the client's tools. The client decides when to ask for approval.
+
 [Projects and adapters](adapters.md) · [Access and privacy](oauth.md#access-and-privacy)

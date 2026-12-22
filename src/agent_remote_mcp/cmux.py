@@ -182,6 +182,52 @@ def workspaces() -> list[dict]:
     return [ws for window in tree["windows"] for ws in window["workspaces"]]
 
 
+def foreground_pid(tty: str | None, agent: Agent) -> int | None:
+    """Only accept the user's agent leading this terminal's foreground process group."""
+    if not isinstance(tty, str) or not re.fullmatch(r"tty[\w.-]+|pts/\d+", tty):
+        return None
+    try:
+        processes = run("ps", "-ww", "-t", tty, "-o", "pid=,pgid=,tpgid=,uid=,stat=,tty=,comm=")
+    except ValueError:
+        return None
+    for line in processes.splitlines():
+        fields = line.split(None, 6)
+        if len(fields) != 7:
+            continue
+        pid, group, foreground, owner, status, device, executable = fields
+        if (
+            device == tty
+            and pid == group == foreground
+            and pid.isdecimal()
+            and int(pid) > 0
+            and owner == str(os.getuid())
+            and status[0] not in "TZ"
+            and Path(executable).name == agent
+        ):
+            return int(pid)
+    return None
+
+
+def resumed_agy_pid(row: dict, tty: str | None) -> int | None:
+    """A restored agy can have a new PID before its first hook runs."""
+    uid = uuid(row.get("session_id"))
+    if not uid or not row.get("cwd") or not Path(row["cwd"]).is_absolute():
+        return None
+    pid = foreground_pid(tty, "agy")
+    if not pid:
+        return None
+    try:
+        args = run("ps", "-ww", "-p", str(pid), "-o", "args=").split()
+        if args[1:3] != ["--conversation", uid] and args[1:2] != [f"--conversation={uid}"]:
+            return None
+        files = run("lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn")
+        if f"n{Path(row['cwd']).resolve()}" in files.splitlines():
+            return pid
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def active_rows() -> list[dict]:
     rows = cmux("sessions", "list", "--json", "--all")["sessions"]
     rows.sort(
@@ -197,11 +243,20 @@ def active_rows() -> list[dict]:
     found = {}
     for row in rows:
         surface = row.get("surface_id")
-        if not row.get("stored_pid_exists") or surface not in tabs or surface in found:
+        if surface not in tabs or surface in found:
             continue
         ws, tab = tabs[surface]
+        tty = tab.get("tty")
+        if not row.get("stored_pid_exists"):
+            if row.get("stored_pid_exists") is not False or AGENTS.get(row.get("agent")) != "agy":
+                continue
+            pid = resumed_agy_pid(row, tty)
+            if not pid:
+                continue
+            row = {**row, "pid": pid}
         found[surface] = {
             **row,
+            "tty": tty,
             "workspace_id": ws.get("id"),
             "workspace": ws.get("title"),
             "title": tab.get("title"),
@@ -240,6 +295,8 @@ def discover() -> list[Live]:
             True,
             surface == os.environ.get("CMUX_SURFACE_ID"),
             launch_cwd,
+            tty=row.get("tty"),
+            recovered=row.get("stored_pid_exists") is False,
         )
         results.append(
             Live(
@@ -267,7 +324,22 @@ def input_state(session: Live) -> dict:
     info = rpc("surface.input_state", surface_id=target(session))
     if not info.get("terminal") or info.get("surface_id") != target(session):
         raise ValueError("The live terminal changed. Refresh list_sessions.")
+    if session.terminal and session.terminal.recovered:
+        # Until the hooks register the replacement process, never send keystrokes.
+        return {**info, "agent": False}
     return info
+
+
+def confirmed_agent(session: Live, info: dict) -> bool:
+    # The cmux agent flag reports lifecycle tracking. Restored sessions may lack it.
+    if info.get("agent"):
+        return True
+    return bool(
+        info.get("agent") is False
+        and session.terminal
+        and session.pid
+        and foreground_pid(session.terminal.tty, session.agent) == session.pid
+    )
 
 
 def capabilities(session: Live, summary: dict) -> None:
@@ -276,15 +348,20 @@ def capabilities(session: Live, summary: dict) -> None:
         info = input_state(session)
     except ValueError:
         info = {}
-    if not info.get("agent"):
+    if not confirmed_agent(session, info):
         summary["has_screen"] = False
         if not session.loaded:
             summary.update(can_send=False, can_interrupt=False)
         return
-    if info.get("waiting_on_human") or info.get("lifecycle") == "needsInput":
+    if (
+        info.get("waiting_on_human")
+        or info.get("lifecycle") == "needsInput"
+        or info.get("state") == "dialog"
+    ):
         summary.update(state="needs_input", can_send=False, can_interrupt=False)
     elif not session.loaded and (
-        info.get("lifecycle") != "running"
+        not info.get("agent")
+        or info.get("lifecycle") != "running"
         or info.get("blocks_typing")
         or (
             info.get("state") != "empty"
@@ -311,9 +388,11 @@ def prompt_empty(session: Live, info: dict, viewport: str | None = None) -> bool
 
 def screen(session: Live) -> str:
     info = input_state(session)
-    if not info.get("agent"):
+    if not confirmed_agent(session, info):
         raise ValueError("cmux could not confirm this agent's screen.")
     viewport = run("cmux", "read-screen", "--surface", target(session))
+    if not confirmed_agent(session, info):
+        raise ValueError("The live terminal changed. Refresh list_sessions.")
     empty = prompt_empty(session, info, viewport)
     if not empty and not info.get("waiting_on_human") and info.get("lifecycle") != "needsInput":
         raise ValueError("There may be a draft in this terminal. Read replies without the screen.")
@@ -395,13 +474,6 @@ def message(session: Live, text: str) -> dict:
         raise ValueError("A nonempty text message is required.")
     if target(session) == os.environ.get("CMUX_SURFACE_ID"):
         raise ValueError("Cannot message the session hosting this server.")
-    info = input_state(session)
-    if (
-        not info.get("agent")
-        or info.get("waiting_on_human")
-        or info.get("lifecycle") == "needsInput"
-    ):
-        raise ValueError("cmux cannot confirm an agent ready for a message.")
     # A resumed conversation can be registered on more than one surface.
     address = session.uid
     if session.pid:
@@ -413,8 +485,17 @@ def message(session: Live, text: str) -> dict:
             if current.pid is None:
                 raise ValueError("Cannot identify a unique process for this conversation.")
             address = target(session)
+    info = input_state(session)
+    if (
+        not confirmed_agent(session, info)
+        or info.get("waiting_on_human")
+        or info.get("lifecycle") == "needsInput"
+        or info.get("state") == "dialog"
+    ):
+        raise ValueError("cmux cannot confirm an agent ready for a message.")
     sender = None if os.environ.get("CMUX_SURFACE_ID") else external_inbox(create=True)
-    if not shutil.which("agent-msg", path=cmux_path()):
+    # The helper can type a wake-up prompt. Untracked agents get inbox delivery only.
+    if not info.get("agent") or not shutil.which("agent-msg", path=cmux_path()):
         raw = run(
             "cmux",
             "agent",
@@ -432,7 +513,7 @@ def message(session: Live, text: str) -> dict:
         return {
             "session_id": session.id,
             "message_id": receipt["id"][:8],
-            "delivery": "Queued in cmux. The recipient's hooks handle delivery.",
+            "delivery": "Queued in cmux. The agent may read it on its next turn.",
         }
     result = run("agent-msg", address, "-", stdin=text, extra_env=sender).strip()
     match = re.fullmatch(r"sent ([a-fA-F0-9]{8}) to (.+?): (.+)", result)

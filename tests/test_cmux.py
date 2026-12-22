@@ -765,6 +765,125 @@ class AgentTests(unittest.TestCase):
             cmux.interrupt(self.session)
             cmd.assert_called_once_with("cmux", "send-key", "--surface", SURFACE, "escape")
 
+    def test_untracked_foreground_agents_use_only_the_inbox(self):
+        info = {**INPUT, "agent": False, "lifecycle": "unknown"}
+        for agent in ("claude", "codex", "agy"):
+            session = replace(
+                self.session,
+                agent=agent,
+                pid=42,
+                terminal=Terminal("cmux", SURFACE, "work", True, tty="ttys123"),
+            )
+            ps = f"42 42 42 {os.getuid()} S+ ttys123 /bin/{agent}"
+            with (
+                self.subTest(agent=agent),
+                patch.object(cmux, "discover", return_value=[session]),
+                patch.object(cmux, "rpc", return_value=info),
+                patch.object(cmux.shutil, "which", return_value="/bin/agent-msg"),
+                patch.object(cmux, "run", return_value=ps) as run,
+            ):
+                (row,), _ = self.hub.list_sessions(False)
+                self.assertTrue(row["can_send"] and row["has_screen"])
+                self.assertFalse(row["can_interrupt"])
+                run.side_effect = [ps, "answer", ps]
+                self.assertEqual(cmux.screen(session), "answer")
+                run.side_effect = [ps, json.dumps({"recipient_surface_id": SURFACE, "id": UID})]
+                receipt = self.hub.send(session.id, "hello")
+                self.assertEqual(receipt["message_id"], UID[:8])
+                run.assert_called_with(
+                    "cmux",
+                    "agent",
+                    "message",
+                    SURFACE,
+                    "--json",
+                    "--",
+                    "-",
+                    stdin="hello",
+                    extra_env=None,
+                )
+                run.reset_mock()
+                with self.assertRaises(ValueError):
+                    cmux.interrupt(session)
+                with self.assertRaises(ValueError):
+                    cmux.slash_command(replace(session, state="idle"), "/status")
+                run.assert_not_called()
+
+    def test_stale_registration_never_grants_access_to_a_shell_or_different_process(self):
+        user = os.getuid()
+        session = replace(
+            self.session, pid=42, terminal=Terminal("cmux", SURFACE, "work", True, tty="ttys123")
+        )
+        info = {**INPUT, "agent": False, "lifecycle": "unknown"}
+        valid = f"42 42 42 {user} S+ ttys123 /bin/codex"
+        shell = f"42 42 42 {user} S+ ttys123 /bin/zsh"
+        with (
+            patch.object(cmux, "discover", return_value=[session]),
+            patch.object(cmux, "rpc", return_value=info),
+            patch.object(cmux, "run") as run,
+        ):
+            for result in (
+                shell,
+                "",
+                valid.replace("42 42 42", "42 42 99"),
+                valid.replace("42", "43"),
+                valid.replace("ttys123", "ttys222"),
+                valid.replace("S+", "Z"),
+                f"42 42 42 {user + 1} S+ ttys123 codex",
+            ):
+                run.return_value = result
+                (row,), _ = self.hub.list_sessions(False)
+                self.assertFalse(row["can_send"] or row["has_screen"])
+                with self.assertRaises(ValueError):
+                    cmux.screen(session)
+                with self.assertRaises(ValueError):
+                    self.hub.send(session.id, "hello")
+            self.assertTrue(all(c.args[0] == "ps" for c in run.call_args_list))
+            run.side_effect = [valid, "shell output", shell]
+            with self.assertRaisesRegex(ValueError, "changed"):
+                cmux.screen(session)
+            run.side_effect = [valid]
+            with (
+                patch.object(cmux, "rpc", return_value={**info, "state": "dialog"}),
+                self.assertRaises(ValueError),
+            ):
+                self.hub.send(session.id, "hello")
+
+    def test_restored_agy_requires_the_exact_conversation_and_directory(self):
+        row = {
+            **self.row,
+            "agent": "antigravity",
+            "pid": 12,
+            "stored_pid_exists": False,
+            "active_for_surface": False,
+        }
+        tab = {"type": "terminal", "id": SURFACE, "tty": "ttys123"}
+        workspace = {"id": WORKSPACE, "panes": [{"surfaces": [tab]}]}
+        ps = f"42 42 42 {os.getuid()} S+ ttys123 /bin/agy"
+        args = f"agy --conversation {UID}"
+        cwd = f"p42\nn{self.root}\n"
+        with (
+            patch.object(cmux, "cmux", return_value={"sessions": [row]}),
+            patch.object(cmux, "workspaces", return_value=[workspace]),
+            patch.object(cmux, "run") as run,
+        ):
+            run.side_effect = [ps, args, cwd]
+            (session,) = cmux.discover()
+            self.assertEqual(session.id, "agy/" + UID)
+            self.assertEqual(session.pid, 42)
+            self.assertEqual(cmux.target(session), SURFACE)
+            with patch.object(cmux, "rpc", return_value=INPUT):
+                self.assertFalse(cmux.input_state(session)["agent"])
+            for result in (
+                [ps, args + "x"],
+                [ps, "agy --conversation " + str(uuid4())],
+                [ps, "agy --prompt " + UID],
+                [ps, args, "n/elsewhere"],
+                [ps.replace("agy", "zsh")],
+                [ValueError("exited")],
+            ):
+                run.side_effect = result
+                self.assertEqual(cmux.discover(), [])
+
     def test_unconfirmed_foreground_and_human_prompts_remove_controls(self):
         with (
             patch("agent_remote_mcp.cmux.discover", return_value=[self.session]),

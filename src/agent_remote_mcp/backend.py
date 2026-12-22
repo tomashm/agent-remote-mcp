@@ -70,6 +70,8 @@ class Terminal:
     can_prompt: bool
     own: bool = False
     launch_cwd: Path | None = None
+    tty: str | None = None
+    recovered: bool = False
 
 
 @dataclass(frozen=True)

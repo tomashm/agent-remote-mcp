@@ -74,6 +74,10 @@ Agent Remote MCP never resumes an existing interactive conversation in a second 
 
 cmux uses `agent-msg` when available and falls back to `cmux agent message` when the helper is absent. Delivery depends on the receiving agent's hooks. Herdr accepts prompts only for an idle, ready agent. See [optional hook setup](docs/hooks.md).
 
+You can run `--adapter cmux` from a regular terminal or a launchd job. The server checks common CLI install locations and lets cmux discover its socket, respecting `CMUX_SOCKET_PATH` and your socket access settings. Run `agent-remote doctor --adapter cmux` in the same environment to check connectivity.
+
+Outside cmux, the first message to a cmux session opens an unfocused workspace named `Agent Remote MCP Inbox` for replies. The server saves only its workspace and surface IDs in `~/.cache/agent-remote-mcp/cmux-inbox` with permissions `600`. Reading or waiting never opens a workspace.
+
 ### Flags for spawned agents
 
 By default the server adds no extra arguments. To set per-agent flags, create `~/.config/agent-remote-mcp/spawn.toml` with permissions `600`. Restart `serve` or `stdio` after editing it. Read-only servers ignore this file.
@@ -171,6 +175,8 @@ The server accepts a private IPv4, shared CGNAT or IPv6 ULA address. It cannot t
 | `notify_when_done` | Request one [completion alert](#completion-notifications) by session ID or launch ID. Pass a `message_id` from `send_message` to follow a specific message. |
 
 For example, ask “Wait up to 30 seconds for Claude Code to answer and tell me if it needs a decision.” One call returns the usual `read_session` details with `previous_state`, `changed` and `timed_out`. A matching direct reply returns immediately, even if it arrived before the call. Without a message ID, the wait starts from the current replies and state. A timeout leaves the session running.
+
+If cmux or its inbox is unavailable, `wait_for_session` follows new replies and state changes while the session remains readable. Only `direct_replies` confirms an answer to the specific message. An unknown session or a message from a different sender still produces an error.
 
 All eight inspection tools declare `readOnlyHint: true` and `destructiveHint: false`. The [client controls approval](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities). Keep confirmation enabled for sending, launching, interrupting and requesting alerts.
 

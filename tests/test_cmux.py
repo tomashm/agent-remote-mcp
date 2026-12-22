@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from agent_remote_mcp import cmux, transcripts
 from agent_remote_mcp.backend import Live, Terminal
+from agent_remote_mcp.local import run
 from agent_remote_mcp.server import Details
 from agent_remote_mcp.sessions import Sessions
 
@@ -148,7 +149,9 @@ class AgentTests(unittest.TestCase):
             for rows in ([other, correct], [correct, other]):
                 registry.return_value = rows
                 self.hub.send(native.id, "hello")
-                send.assert_called_once_with("agent-msg", SURFACE, "-", stdin="hello")
+                send.assert_called_once_with(
+                    "agent-msg", SURFACE, "-", stdin="hello", extra_env=None
+                )
                 send.reset_mock()
             registry.side_effect = [[correct, other], [other]]
             with self.assertRaisesRegex(ValueError, "terminal changed"):
@@ -256,9 +259,92 @@ class AgentTests(unittest.TestCase):
             ) as cmd,
         ):
             receipt = cmux.message(self.session, payload)
-            cmd.assert_called_once_with("agent-msg", UID, "-", stdin=payload)
+            cmd.assert_called_once_with("agent-msg", UID, "-", stdin=payload, extra_env=None)
             self.assertEqual(receipt["message_id"], "ABCD1234")
             self.assertEqual(receipt["delivery"], "queued")
+
+    def test_minimal_path_finds_cli_and_preserves_socket_override(self):
+        program = self.home / ".local/bin/cmux"
+        program.parent.mkdir(parents=True)
+        program.write_text('#!/bin/sh\nprintf "%s" "$CMUX_SOCKET_PATH"\n')
+        program.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home), "CMUX_SOCKET_PATH": "sample.sock"}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(run("cmux", "ping"), "sample.sock")
+            self.assertEqual(os.environ["PATH"], env["PATH"])
+
+    def test_outside_cmux_sends_from_a_dedicated_unfocused_inbox(self):
+        workspace = str(uuid4())
+        created = {"workspace_id": workspace, "surface_id": SENDER}
+        existing = {**created, "terminal": True, "agent": False}
+        address = {"CMUX_WORKSPACE_ID": workspace, "CMUX_SURFACE_ID": SENDER}
+        with (
+            patch.dict(os.environ, {"HOME": str(self.home)}, clear=True),
+            patch("agent_remote_mcp.cmux.input_state", return_value=INPUT),
+            patch("agent_remote_mcp.cmux.rpc", side_effect=[created, existing]) as rpc,
+            patch("agent_remote_mcp.cmux.shutil.which", return_value="/bin/agent-msg") as helper,
+            patch(
+                "agent_remote_mcp.cmux.run", return_value="sent ABCD1234 to agent: queued"
+            ) as cmd,
+        ):
+            self.assertEqual(cmux.external_inbox(create=False), {})
+            rpc.assert_not_called()
+            cmux.message(self.session, "one")
+            rpc.assert_called_once_with(
+                "workspace.create", title="Agent Remote MCP Inbox", cwd=str(self.home), focus=False
+            )
+            cmd.assert_called_once_with("agent-msg", UID, "-", stdin="one", extra_env=address)
+            helper.return_value = None
+            cmd.return_value = json.dumps({"id": UID, "recipient_surface_id": SURFACE})
+            cmux.message(self.session, "two")
+            rpc.assert_called_with("surface.input_state", surface_id=SENDER)
+            self.assertEqual(cmd.call_args.kwargs["extra_env"], address)
+            self.assertNotIn("CMUX_SURFACE_ID", os.environ)
+            self.assertEqual(cmux.external_inbox(create=False), address)
+            original = {
+                "sender_surface_id": SENDER,
+                "recipient_surface_id": SURFACE,
+                "id": UID,
+                "state": "read",
+            }
+            reply = {
+                "sender_surface_id": SURFACE,
+                "recipient_surface_id": SENDER,
+                "in_reply_to": UID,
+                "body": "done",
+            }
+            with patch(
+                "agent_remote_mcp.cmux.cmux",
+                side_effect=[{"messages": [original]}, {"messages": [reply]}],
+            ):
+                self.assertEqual(
+                    cmux.delivery(self.session, UID[:8])["direct_replies"][0]["text"], "done"
+                )
+
+    def test_replaces_a_closed_or_repurposed_inbox_on_send_only(self):
+        addresses = [{"surface_id": str(uuid4()), "workspace_id": str(uuid4())} for _ in range(3)]
+        with (
+            patch.dict(os.environ, {"HOME": str(self.home)}, clear=True),
+            patch(
+                "agent_remote_mcp.cmux.rpc",
+                side_effect=[
+                    addresses[0],
+                    ValueError("closed"),
+                    addresses[1],
+                    {**addresses[1], "agent": True, "terminal": True},
+                    addresses[2],
+                ],
+            ),
+        ):
+            for item in addresses:
+                sender = cmux.external_inbox(create=True)
+                self.assertEqual(sender["CMUX_SURFACE_ID"], item["surface_id"])
+                self.assertEqual(cmux.external_inbox(create=False), sender)
+            path = self.home / ".cache/agent-remote-mcp/cmux-inbox"
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            path.chmod(0o644)
+            with self.assertRaises(cmux.InboxUnavailable):
+                cmux.external_inbox(create=True)
 
     def test_native_message_when_helper_is_absent(self):
         payload = "follow up"
@@ -272,7 +358,15 @@ class AgentTests(unittest.TestCase):
         ):
             result = cmux.message(self.session, payload)
             cmd.assert_called_once_with(
-                "cmux", "agent", "message", SURFACE, "--json", "--", "-", stdin=payload
+                "cmux",
+                "agent",
+                "message",
+                SURFACE,
+                "--json",
+                "--",
+                "-",
+                stdin=payload,
+                extra_env=None,
             )
             self.assertEqual(result["message_id"], UID[:8])
 
@@ -305,6 +399,24 @@ class AgentTests(unittest.TestCase):
             self.assertRaises(ValueError),
         ):
             cmux.delivery(self.session, "12345678")
+
+    def test_only_missing_return_address_allows_polling_for_a_known_message(self):
+        original = {"id": UID, "recipient_surface_id": SURFACE, "sender_surface_id": None}
+        with (
+            patch.object(self.hub, "resolve", return_value=(self.session, self.root)),
+            patch("agent_remote_mcp.cmux.input_state", return_value=INPUT),
+            patch("agent_remote_mcp.cmux.cmux") as inbox,
+        ):
+            inbox.return_value = {"messages": [original]}
+            with self.assertRaises(cmux.InboxUnavailable):
+                self.hub.read(self.session.id, 1, False, UID[:8])
+            result = self.hub.read(self.session.id, 1, False, UID[:8], polling=True)
+            self.assertNotIn("direct_replies", result)
+            self.assertNotIn("delivery", result)
+            for rows in ([], [original, original], [{**original, "sender_surface_id": "other"}]):
+                inbox.return_value = {"messages": rows}
+                with self.subTest(rows=rows), self.assertRaises(ValueError):
+                    self.hub.read(self.session.id, 1, False, UID[:8], polling=True)
 
     def test_read_session_with_message_id_formats_cmux_reply_times(self):
         original = {

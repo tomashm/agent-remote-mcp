@@ -7,14 +7,36 @@ from pathlib import Path
 from typing import Any
 
 
+def cmux_path() -> str:
+    """Include GUI and user installs when launchd supplies only system paths."""
+    home = Path.home()
+    bundle = "cmux.app/Contents/Resources/bin"
+    return os.pathsep.join(
+        (
+            os.environ.get("PATH") or os.defpath,
+            str(home / ".local/bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            str(home / "Applications" / bundle),
+            f"/Applications/{bundle}",
+        )
+    )
+
+
 def run(
     *args: str,
     cwd: Path | None = None,
     stdin: str = "",
     ok: tuple[int, ...] = (0,),
+    extra_env: dict[str, str] | None = None,
 ) -> str:
     # Select the repository by its working directory even when started by a Git hook.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    if args[0] in ("cmux", "agent-msg"):
+        # cmux handles socket discovery and explicit CMUX_SOCKET_PATH overrides.
+        env["PATH"] = cmux_path()
+    if extra_env:
+        env.update(extra_env)
     try:
         result = subprocess.run(
             args,

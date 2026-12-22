@@ -183,9 +183,17 @@ class Sessions:
         rows.sort(key=lambda item: item["state"] != "needs_input")
         return rows, warnings
 
-    def read(self, session_id: str, count: int, screen: bool, message_id: str | None) -> dict:
+    def read(
+        self,
+        session_id: str,
+        count: int,
+        screen: bool,
+        message_id: str | None,
+        *,
+        polling: bool = False,
+    ) -> dict:
         if self.direct.owns(session_id):
-            return self.direct.read(session_id, count, screen, message_id)
+            return self.direct.read(session_id, count, screen, None if polling else message_id)
         session, root = self.resolve(session_id)
         result = describe(session, root)
         if session.agent == "claude" and not session.transcript:
@@ -193,7 +201,11 @@ class Sessions:
             session = replace(session, transcript=path)
         result["replies"] = recent(session, count, 3000)
         if message_id:
-            result.update(cmux.delivery(session, message_id))
+            try:
+                result.update(cmux.delivery(session, message_id))
+            except cmux.InboxUnavailable:
+                if not polling:
+                    raise
         if screen and session.terminal:
             result["screen"] = (
                 cmux.screen(session)

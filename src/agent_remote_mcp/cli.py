@@ -12,6 +12,7 @@ from pathlib import Path
 from . import SERVER_NAME, hooks
 from .backend import Adapter
 from .http import Access, load_key
+from .local import cmux_path
 from .projects import projects
 from .sessions import Sessions, discover
 from .sharing import authority, serve_online, share, share_named, vpn_address
@@ -173,7 +174,8 @@ def main() -> None:
             if args.adapter == "cmux":
                 tools.append("agent-msg")
             for tool in tools:
-                print(tool, shutil.which(tool) or "unavailable")
+                path = cmux_path() if tool in ("agent-msg", "cmux") else None
+                print(tool, shutil.which(tool, path=path) or "unavailable")
             for tool in ("cloudflared", "tailscale"):
                 print(tool, shutil.which(tool) or "unavailable", "(optional)")
             print("Projects", ", ".join(roots))

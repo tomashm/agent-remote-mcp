@@ -165,14 +165,26 @@ def build_server(
     ) -> WaitResult:
         """Wait for a new reply or state change by exact session ID or launch_id.
         A matching direct reply to a send_message ID returns immediately, even if already
-        received. Returns read_session details, previous_state, changed fields and timed_out.
+        received. Without a cmux inbox, polls the authorized session for new replies or state
+        changes. Only direct_replies confirm a reply to that message. Returns read_session
+        details, previous_state, changed fields and timed_out.
         A timeout leaves the agent running. No screen is requested."""
+
+        async def poll() -> Details:
+            nonlocal message_id
+            result = await asyncio.to_thread(
+                backend.read, session_id, 2, False, message_id, polling=True
+            )
+            if result.get("delivery") is None:
+                message_id = None
+            return Details.model_validate(permissions(result))
+
         timer = asyncio.timeout(timeout_seconds)
         initial: Details | None = None
         changed: list[Change] = []
         try:
             async with timer:
-                initial = current = await read_session(session_id, message_id=message_id)
+                initial = current = await poll()
                 while True:
                     if current.state != initial.state:
                         changed.append("state")
@@ -183,7 +195,7 @@ def build_server(
                     if changed:
                         break
                     await asyncio.sleep(min(1.0, timeout_seconds / 2))
-                    current = await read_session(session_id, message_id=message_id)
+                    current = await poll()
         except TimeoutError:
             if not timer.expired():
                 raise

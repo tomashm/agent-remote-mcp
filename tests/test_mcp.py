@@ -16,8 +16,10 @@ import uvicorn
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.fastmcp.exceptions import ToolError
 from test_direct import install_stubs
 
+from agent_remote_mcp.backend import Live, Terminal
 from agent_remote_mcp.http import Access, authenticated, load_key
 from agent_remote_mcp.server import build_server
 from agent_remote_mcp.sessions import Sessions
@@ -88,7 +90,10 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_direct_reply_arriving_before_or_during_wait(self):
         answered = self.snapshot | {"direct_replies": [{"text": "done"}], "delivery": "read"}
-        for earlier in ([], [self.snapshot.copy(), self.snapshot | {"delivery": "read"}]):
+        for earlier in (
+            [],
+            [self.snapshot | {"delivery": "queued"}, self.snapshot | {"delivery": "read"}],
+        ):
             with (
                 patch.object(self.backend, "read", side_effect=[*earlier, answered.copy()]) as read,
                 patch("agent_remote_mcp.server.asyncio.sleep"),
@@ -117,6 +122,108 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["changed"], [])
             self.assertEqual(result["updated"], "later")
             self.assertEqual(result["replies"][0]["text"], "earlier")
+
+    async def test_no_cmux_terminal_polls_native_replies_from_first_snapshot(self):
+        root = Path.cwd()
+        session = Live("claude", "one", root, "job", "working", transcript=root / "sample.jsonl")
+        with (
+            patch.object(self.backend, "resolve", return_value=(session, root)),
+            patch(
+                "agent_remote_mcp.sessions.recent",
+                side_effect=[[{"text": "before"}], [{"text": "after"}]],
+            ),
+            patch("agent_remote_mcp.server.asyncio.sleep"),
+        ):
+            result = await self.wait(message_id="12345678")
+        self.assertEqual(result["changed"], ["replies"])
+        self.assertEqual(result["replies"][0]["text"], "after")
+        self.assertEqual(result["direct_replies"], [])
+        self.assertIsNone(result["delivery"])
+
+    async def test_wait_without_inbox_never_opens_a_workspace(self):
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.dict(os.environ, {"HOME": home}, clear=True),
+        ):
+            root = Path(home)
+            session = Live(
+                "claude",
+                "one",
+                root,
+                "job",
+                "working",
+                terminal=Terminal("cmux", "test", "Work", True),
+            )
+            with (
+                patch.object(self.backend, "resolve", return_value=(session, root)),
+                patch("agent_remote_mcp.cmux.input_state", return_value={"agent": True}),
+                patch("agent_remote_mcp.cmux.rpc") as rpc,
+            ):
+                result = await self.wait(message_id="12345678", timeout_seconds=1)
+                rpc.assert_not_called()
+                self.assertTrue(result["timed_out"])
+                self.assertEqual(result["changed"], [])
+                self.assertIsNone(result["delivery"])
+                self.assertFalse((root / ".cache/agent-remote-mcp/cmux-inbox").exists())
+
+    async def test_socket_loss_mid_wait_keeps_the_baseline_and_stops_inbox_reads(self):
+        root = Path.cwd()
+        terminal = Terminal("cmux", "test", "Work", True)
+        working = Live(
+            "claude",
+            "one",
+            root,
+            "job",
+            "working",
+            terminal=terminal,
+            transcript=root / "sample.jsonl",
+        )
+        idle = Live(
+            "claude",
+            "one",
+            root,
+            "job",
+            "idle",
+            terminal=terminal,
+            transcript=root / "sample.jsonl",
+        )
+        original = {
+            "id": "12345678",
+            "sender_surface_id": "sender",
+            "recipient_surface_id": "test",
+            "state": "read",
+        }
+        with (
+            patch.dict(os.environ, {"CMUX_SURFACE_ID": "sender"}),
+            patch.object(
+                self.backend,
+                "resolve",
+                side_effect=[(working, root), (working, root), (idle, root)],
+            ),
+            patch("agent_remote_mcp.cmux.input_state", return_value={"agent": True}),
+            patch(
+                "agent_remote_mcp.cmux.cmux",
+                side_effect=[{"messages": [original]}, {"messages": []}, ValueError("offline")],
+            ) as cli,
+            patch("agent_remote_mcp.sessions.recent", return_value=[]),
+            patch("agent_remote_mcp.server.asyncio.sleep"),
+        ):
+            result = await self.wait(message_id="12345678")
+        self.assertEqual(cli.call_count, 3)
+        self.assertEqual(result["previous_state"], "working")
+        self.assertEqual(result["changed"], ["state"])
+        self.assertIsNone(result["delivery"])
+        self.assertFalse(result["can_send"] or result["can_interrupt"])
+
+    async def test_wait_does_not_mask_unknown_sessions(self):
+        with (
+            patch.object(
+                self.backend, "resolve", side_effect=ValueError("unknown session")
+            ) as resolve,
+            self.assertRaisesRegex(ToolError, "unknown session"),
+        ):
+            await self.wait(message_id="12345678")
+        resolve.assert_called_once()
 
     async def test_cancellation_stops_waiting(self):
         with patch.object(self.backend, "read", return_value=self.snapshot.copy()) as read:

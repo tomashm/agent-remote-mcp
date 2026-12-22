@@ -1,14 +1,67 @@
 """Access existing cmux agents by verified UUID and terminal surface."""
 
+import fcntl
 import json
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
 from typing import Any
 
 from .backend import AGENTS, Live, State, Terminal, timestamp, uuid
-from .local import cmux, rpc, run
+from .local import cmux, cmux_path, rpc, run
+
+
+class InboxUnavailable(ValueError):
+    """The server cannot track a direct reply. Session reads may still work."""
+
+
+def external_inbox(*, create: bool) -> dict[str, str]:
+    """Keep one private return address for callers outside cmux. Never use the focused tab."""
+    path = Path.home() / ".cache/agent-remote-mcp/cmux-inbox"
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        flags |= os.O_RDWR | os.O_CREAT
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileNotFoundError:
+        if create:
+            raise
+        return {}
+    with os.fdopen(fd, "r+" if create else "r") as file:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise InboxUnavailable("Expected a private cmux inbox file owned by you.")
+        fcntl.flock(fd, fcntl.LOCK_EX if create else fcntl.LOCK_SH)
+        workspace, _, surface = file.read(128).strip().partition(" ")
+        if uuid(workspace) and uuid(surface):
+            if not create:
+                return {"CMUX_WORKSPACE_ID": workspace, "CMUX_SURFACE_ID": surface}
+            try:
+                current = rpc("surface.input_state", surface_id=surface)
+            except ValueError:
+                current = {}
+            if (
+                current.get("terminal")
+                and not current.get("agent")
+                and current.get("surface_id") == surface
+                and current.get("workspace_id") == workspace
+            ):
+                return {"CMUX_WORKSPACE_ID": workspace, "CMUX_SURFACE_ID": surface}
+        if not create:
+            return {}
+        new = rpc(
+            "workspace.create", title="Agent Remote MCP Inbox", cwd=str(Path.home()), focus=False
+        )
+        workspace, surface = new.get("workspace_id"), new.get("surface_id")
+        if not workspace or not surface or not uuid(workspace) or not uuid(surface):
+            raise InboxUnavailable("cmux did not provide a return address.")
+        file.seek(0)
+        file.write(f"{workspace} {surface}\n")
+        file.truncate()
+        return {"CMUX_WORKSPACE_ID": workspace, "CMUX_SURFACE_ID": surface}
 
 
 def state(row: dict[str, Any]) -> State:
@@ -171,8 +224,19 @@ def message(session: Live, text: str) -> dict:
             if current.pid is None:
                 raise ValueError("Cannot identify a unique process for this conversation.")
             address = target(session)
-    if not shutil.which("agent-msg"):
-        raw = run("cmux", "agent", "message", target(session), "--json", "--", "-", stdin=text)
+    sender = None if os.environ.get("CMUX_SURFACE_ID") else external_inbox(create=True)
+    if not shutil.which("agent-msg", path=cmux_path()):
+        raw = run(
+            "cmux",
+            "agent",
+            "message",
+            target(session),
+            "--json",
+            "--",
+            "-",
+            stdin=text,
+            extra_env=sender,
+        )
         receipt = json.loads(raw)
         if receipt.get("recipient_surface_id") != target(session) or not receipt.get("id"):
             raise ValueError("Delivery unconfirmed. Check the session before sending again.")
@@ -181,7 +245,7 @@ def message(session: Live, text: str) -> dict:
             "message_id": receipt["id"][:8],
             "delivery": "Queued in cmux. The recipient's hooks handle delivery.",
         }
-    result = run("agent-msg", address, "-", stdin=text).strip()
+    result = run("agent-msg", address, "-", stdin=text, extra_env=sender).strip()
     match = re.fullmatch(r"sent ([a-fA-F0-9]{8}) to (.+?): (.+)", result)
     if not match:
         raise ValueError("Delivery unconfirmed. Check the session before sending again.")
@@ -201,23 +265,40 @@ def reply_time(created: object) -> str | None:
 
 def delivery(session: Live, message_id: str) -> dict:
     """Only expose replies to this server's message in the specified session."""
+    if not session.terminal or session.terminal.adapter != "cmux":
+        raise InboxUnavailable("This session has no cmux terminal.")
     sender = os.environ.get("CMUX_SURFACE_ID")
     if not sender:
-        raise ValueError("The server has no cmux inbox. Read the session's recent replies instead.")
+        try:
+            sender = external_inbox(create=False).get("CMUX_SURFACE_ID")
+        except (OSError, ValueError) as exc:
+            raise InboxUnavailable("Cannot read the cmux return address.") from exc
+    if not sender:
+        raise InboxUnavailable("No cmux return address for this message.")
 
     def inbox(surface: str) -> list[dict]:
-        return cmux("agent", "inbox", "--json", "--surface", surface, "--limit", "100")["messages"]
+        try:
+            return cmux("agent", "inbox", "--json", "--surface", surface, "--limit", "100")[
+                "messages"
+            ]
+        except (OSError, ValueError, KeyError) as exc:
+            raise InboxUnavailable("Cannot read the cmux inbox.") from exc
 
     matches = [
         row
         for row in inbox(target(session))
-        if row.get("sender_surface_id") == sender
-        and row.get("recipient_surface_id") == target(session)
+        if row.get("recipient_surface_id") == target(session)
         and row["id"][:8].lower() == message_id.lower()
     ]
-    if len(matches) != 1:
+    if not matches:
         raise ValueError("No matching outgoing message in this terminal's recent inbox.")
+    if len(matches) != 1:
+        raise ValueError("Multiple outgoing messages have this ID prefix.")
     original = matches[0]
+    if not original.get("sender_surface_id"):
+        raise InboxUnavailable("This message has no cmux return address.")
+    if original["sender_surface_id"] != sender:
+        raise ValueError("No matching outgoing message in this terminal's recent inbox.")
     responses = [
         {"time": reply_time(row.get("created_at")), "text": row["body"][:3000]}
         for row in inbox(sender)

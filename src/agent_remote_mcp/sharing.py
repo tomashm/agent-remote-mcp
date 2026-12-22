@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 from . import SERVER_NAME
-from .http import ACCESS_HEADER, CHALLENGE, Access
+from .http import ACCESS_HEADER, CHALLENGE, Access, oauth_challenge, validate_hostname
 from .local import run
 
 if TYPE_CHECKING:
@@ -47,31 +47,45 @@ def authority(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
-def requires_key(conn: HTTPConnection, access: Access) -> bool:
+def probe(conn: HTTPConnection, access: Access) -> str | None:
     """Check for this server's authentication challenge without sending a credential."""
     try:
         conn.request("GET", "/mcp")
         response = conn.getresponse()
         if 200 <= response.status < 300:
             raise ValueError("Refusing to share a service that accepts anonymous requests.")
-        return (
-            response.status == 401
-            and response.getheader("WWW-Authenticate") == CHALLENGE
-            and response.getheader(ACCESS_HEADER) == access.value
-        )
+        if response.status != 401 or response.getheader(ACCESS_HEADER) != access.value:
+            return None
+        challenge = response.getheader("WWW-Authenticate") or ""
+        if challenge == CHALLENGE:
+            return ""
+        match = re.search(r'resource_metadata="https://([a-z0-9.-]+)/', challenge)
+        if match and challenge == oauth_challenge(match[1], access):
+            validate_hostname(match[1])
+            return match[1]
+        return None
     finally:
         conn.close()
 
 
-def check_local(port: int, access: Access = Access.READ) -> None:
+def requires_key(conn: HTTPConnection, access: Access) -> bool:
+    hostname = probe(conn, access)
+    return hostname is not None and (
+        not hostname or not isinstance(conn, HTTPSConnection) or hostname == conn.host
+    )
+
+
+def check_local(port: int, access: Access = Access.READ) -> str:
     if access is Access.LOCAL:
         raise ValueError("Local keys cannot be used for sharing.")
     try:
-        if not requires_key(HTTPConnection("127.0.0.1", port, timeout=3), access):
+        hostname = probe(HTTPConnection("127.0.0.1", port, timeout=3), access)
+        if hostname is None:
             raise ValueError(
                 f"Refusing to expose this port. Start agent-remote serve --{access.value} "
                 "and use the same access mode for share."
             )
+        return hostname
     except (OSError, HTTPException):
         raise ValueError(
             f"No local MCP server on port {port}. Start agent-remote serve --{access.value} first."
@@ -138,15 +152,7 @@ def tunnel_ready(port: int) -> bool:
 
 async def share_named(port: int, access: Access, credentials: Path, hostname: str) -> None:
     """Use a locally managed tunnel, restricted to one hostname and the MCP path."""
-    if (
-        len(hostname) > 253
-        or "." not in hostname
-        or not all(
-            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
-            for part in hostname.split(".")
-        )
-    ):
-        raise ValueError("Specify a DNS hostname, for example mcp.example.com.")
+    validate_hostname(hostname)
     path = private_file(credentials)
     try:
         tunnel_id = UUID(str(json.loads(path.read_bytes())["TunnelID"]))
@@ -156,6 +162,12 @@ async def share_named(port: int, access: Access, credentials: Path, hostname: st
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         metrics = sock.getsockname()[1]
+    oauth_host = await asyncio.to_thread(check_local, port, access)
+    route = "^/mcp$"
+    if oauth_host:
+        if oauth_host != hostname:
+            raise ValueError("OAuth hostname must match the tunnel hostname.")
+        route = r"^/(mcp|authorize|login|register|token|revoke|\.well-known/oauth-(authorization-server|protected-resource(/mcp)?))$"
     config = {
         "tunnel": str(tunnel_id),
         "credentials-file": str(path),
@@ -164,7 +176,7 @@ async def share_named(port: int, access: Access, credentials: Path, hostname: st
         "ingress": [
             {
                 "hostname": hostname,
-                "path": "^/mcp$",
+                "path": route,
                 "service": f"http://{target}",
                 "originRequest": {"httpHostHeader": target},
             },

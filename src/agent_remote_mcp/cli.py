@@ -75,6 +75,10 @@ def permissions(command: argparse.ArgumentParser) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="agent-remote", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    clients = commands.add_parser("oauth-clients", help="List approved OAuth clients or revoke one")
+    clients.add_argument(
+        "--revoke", metavar="CLIENT_ID", help="Forget the client and invalidate its tokens."
+    )
     key = commands.add_parser("key", help="Print the private HTTP API key for the selected access")
     permissions(key)
     key.add_argument("--rotate", action="store_true", help="Revoke this key and print a new one.")
@@ -120,6 +124,11 @@ def main() -> None:
         if name == "serve":
             http_options(command)
             permissions(command)
+            command.add_argument(
+                "--oauth-hostname",
+                metavar="HOST",
+                help="Enable OAuth at this fixed HTTPS hostname. Defaults to read-only.",
+            )
             access = command.add_mutually_exclusive_group()
             access.add_argument(
                 "--online",
@@ -137,10 +146,17 @@ def main() -> None:
 
     if args.command == "serve" and args.tunnel_token_file and not args.online:
         parser.error("--tunnel-token-file requires --online when starting the server.")
+    if args.command == "serve" and args.oauth_hostname is not None and (args.vpn or args.online):
+        parser.error("Use --oauth-hostname with a separate named tunnel or HTTPS proxy.")
 
     backend = None
     notifications = None
     try:
+        if args.command == "oauth-clients":
+            from .oauth import manage_clients
+
+            manage_clients(args.revoke)
+            return
         if args.command == "hook":
             hooks.record(args.agent, json.load(sys.stdin))
             return
@@ -198,7 +214,7 @@ def main() -> None:
         else:
             host = vpn_address(args.vpn) if args.vpn is not None else "127.0.0.1"
             address = authority(host, args.port)
-            remote = args.online or args.vpn is not None
+            remote = args.online or args.vpn is not None or args.oauth_hostname is not None
             mode = args.access or (Access.READ if remote else Access.LOCAL)
         if mode is not Access.READ:
             backend.direct.spawn_args = load_spawn_args()
@@ -214,7 +230,7 @@ def main() -> None:
         if args.command == "stdio":
             server.run(transport="stdio")
             return
-        app = authenticated(server.streamable_http_app(), mode)
+        app = authenticated(server.streamable_http_app(), mode, args.oauth_hostname)
         print(
             f"Starting {SERVER_NAME} at http://{address}/mcp",
             file=sys.stderr,

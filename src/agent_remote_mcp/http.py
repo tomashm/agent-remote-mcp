@@ -1,7 +1,9 @@
 """Single-user authentication for the HTTP MCP endpoint."""
 
 import os
+import re
 import secrets
+import sqlite3
 import stat
 from enum import StrEnum
 from pathlib import Path
@@ -63,9 +65,38 @@ def load_key(access: Access = Access.LOCAL, *, rotate: bool = False) -> str:
     return read_key(path)
 
 
-def authenticated(app: ASGIApp, access: Access) -> ASGIApp:
+def validate_hostname(hostname: str) -> None:
+    if (
+        len(hostname) > 253
+        or "." not in hostname
+        or any(
+            not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+            for part in hostname.split(".")
+        )
+    ):
+        raise ValueError("Specify a DNS hostname, for example mcp.example.com.")
+
+
+def oauth_challenge(hostname: str, access: Access) -> str:
+    scope = "mcp:control" if access is Access.CONTROL else "mcp:read"
+    return f'{CHALLENGE}, resource_metadata="https://{hostname}/.well-known/oauth-protected-resource/mcp", scope="{scope}"'
+
+
+def authenticated(app: ASGIApp, access: Access, oauth_hostname: str | None = None) -> ASGIApp:
     path = access.path
     load_key(access)
+    oauth = routes = None
+    challenge = CHALLENGE
+    if oauth_hostname is not None:
+        from .oauth import Provider
+        from .oauth_routes import endpoints
+
+        if access is Access.LOCAL:
+            raise ValueError("OAuth requires a separate read-only or control key.")
+        validate_hostname(oauth_hostname)
+        oauth = Provider(oauth_hostname, access)
+        routes = endpoints(oauth)
+        challenge = oauth_challenge(oauth_hostname, access)
 
     async def serve(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -74,9 +105,19 @@ def authenticated(app: ASGIApp, access: Access) -> ASGIApp:
 
         async def private(message: Message) -> None:
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message)["cache-control"] = "no-store"
+                headers = MutableHeaders(scope=message)
+                headers["cache-control"] = "no-store"
+                if scope["path"] == "/login":
+                    headers["content-security-policy"] = (
+                        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+                    )
+                    headers["referrer-policy"] = "same-origin"
+                    headers["x-content-type-options"] = "nosniff"
             await send(message)
 
+        if routes and scope["path"] != "/mcp":
+            await routes(scope, receive, private)
+            return
         headers = Headers(scope=scope)
         origins = headers.getlist("origin")
         if origins and (len(origins) != 1 or origins[0] not in ORIGINS):
@@ -99,7 +140,16 @@ def authenticated(app: ASGIApp, access: Access) -> ASGIApp:
             if secrets.compare_digest(candidate.encode(), key.encode()):
                 await app(scope, receive, private)
                 return
-        challenge = {"WWW-Authenticate": CHALLENGE, ACCESS_HEADER: access.value}
-        await Response(status_code=401, headers=challenge)(scope, receive, private)
+        elif oauth and auth and len(candidate) == 43:
+            try:
+                token = await oauth.load_access_token(candidate)
+            except (sqlite3.Error, OSError, ValueError):
+                await Response(status_code=503)(scope, receive, private)
+                return
+            if token and token.resource == oauth.resource and token.scopes == [oauth.scope]:
+                await app(scope, receive, private)
+                return
+        denial = {"WWW-Authenticate": challenge, ACCESS_HEADER: access.value}
+        await Response(status_code=401, headers=denial)(scope, receive, private)
 
     return serve

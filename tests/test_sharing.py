@@ -433,6 +433,35 @@ class SharingTests(unittest.TestCase):
         self.assertNotIn("secret-value", output + str(args) + str(config))
         self.assertFalse(Path(args[2]).exists())
 
+    def test_oauth_tunnel_uses_only_its_issuer_and_exact_paths(self):
+        self.local_server("--oauth-hostname", "mcp.example.com")
+        self.token.write_text(json.dumps({"TunnelID": "86904e90-e882-4267-8a14-614cb24779a7"}))
+        flags = ("--tunnel-credentials", str(self.token), "--hostname")
+        wrong = self.cli("share", *flags, "wrong.example.com")
+        self.assertIn("must match", wrong.communicate(timeout=7)[0])
+        tunnel = self.cli("share", *flags, "mcp.example.com")
+        for _ in range(150):
+            if (self.project / "config").is_file() or tunnel.poll() is not None:
+                break
+            time.sleep(0.03)
+        config = json.loads((self.project / "config").read_text())
+        pattern = config["ingress"][0]["path"]
+        for path in [
+            "/mcp",
+            "/token",
+            "/authorize",
+            "/register",
+            "/revoke",
+            "/login",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-authorization-server",
+        ]:
+            self.assertRegex(path, pattern)
+        for path in ["/", "/login/other", "/token/test", "/.well-known/other", "/mcp/private"]:
+            self.assertNotRegex(path, pattern)
+        self.assertEqual(config["ingress"][1], {"service": "http_status:404"})
+
     def test_local_tunnel_never_falls_back_to_quick_tunnel(self):
         self.local_server("--read-only")
         credentials = ("--tunnel-credentials", str(self.token))

@@ -10,4 +10,5 @@ read-only-key
 allow-control-key
 notifications.toml
 spawn.toml
+oauth.sqlite3*
 .DS_Store

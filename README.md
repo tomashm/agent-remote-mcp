@@ -23,12 +23,13 @@ agent-remote doctor
 
 | Client | Command |
 | --- | --- |
+| [ChatGPT or Claude with OAuth](#connect-with-oauth) | `agent-remote serve --oauth-hostname mcp.example.com` with a named HTTPS tunnel |
 | [Claude on iPhone](#claude-voice-on-iphone) or another hosted client | `agent-remote serve --online` |
 | Client on this computer | `agent-remote serve` |
 | Client on your [Tailscale](#private-vpn) network | `agent-remote serve --vpn tailscale` |
 | Client on [Nebula or another VPN](#private-vpn) | `agent-remote serve --vpn 192.168.100.23` using this computer's VPN IP |
 
-Plain `serve` listens only at `http://127.0.0.1:8377/mcp`. Online mode adds a public Cloudflare Tunnel to that local server. VPN mode binds only to the selected IP. Every HTTP request needs the [key for the selected access level](#access-and-privacy). Remote connections start read-only. Use `--port` to change the local port. Ctrl-C stops the server, its active CLI turns and any tunnel it started.
+Plain `serve` listens only at `http://127.0.0.1:8377/mcp`. Online mode adds a public Cloudflare Tunnel to that local server. VPN mode binds only to the selected IP. Every MCP request needs the [key for the selected access level](#access-and-privacy) or an approved OAuth access token. Remote connections start read-only. Use `--port` to change the local port. Ctrl-C stops the server, its active CLI turns and any tunnel it started.
 
 An MCP client on this computer can also start the server directly over stdio. This option needs no tunnel or API key.
 
@@ -111,7 +112,24 @@ The default [Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/
 
 To share an existing `agent-remote serve --read-only` server, run `agent-remote share` in another terminal. For control, specify `--allow-control` on both commands. `share` refuses a plain local server or a permissions mismatch. Ctrl-C in the second terminal closes only the tunnel.
 
-[OpenAI lists custom MCP connections as web-only](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt). Use Claude for this custom connector on iPhone.
+## Connect with OAuth
+
+Use a dedicated, stable HTTPS hostname. The MCP Python SDK handles OAuth in the server process. No extra service is required. For a [locally managed Cloudflare Tunnel](#manage-the-tunnel-locally), run these commands in separate terminals with your hostname and credentials file.
+
+```sh
+agent-remote serve --oauth-hostname mcp.example.com --read-only
+agent-remote share --hostname mcp.example.com --read-only \
+  --tunnel-credentials ~/.cloudflared/YOUR-TUNNEL-ID.json
+```
+
+Replace `--read-only` with `--allow-control` on both commands for agent control. The server uses its configured hostname as the issuer and binds tokens to the exact MCP resource, current key and access level. Restart `share` after enabling OAuth. A different HTTPS proxy must forward `/mcp`, `/authorize`, `/login`, `/register`, `/token`, `/revoke`, `/.well-known/oauth-authorization-server` and both `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp`. Disable request body logging.
+
+1. In [ChatGPT Plugins](https://chatgpt.com/plugins), select **+** and **Add custom MCP server**. In Claude, add a custom connector. Name it **Agent Remote MCP** and use `https://mcp.example.com/mcp` with your hostname.
+2. Choose **OAuth** with [dynamic client registration](https://developers.openai.com/plugins/build/auth) (DCR). Leave the client ID and secret blank. The server accepts only ChatGPT and Claude callbacks. Registration alone grants no access.
+3. Start the connection. Check the hostname, requesting app and permissions on the approval page. On macOS, run `agent-remote key --read-only | pbcopy` or `agent-remote key --allow-control | pbcopy` for the selected mode. Paste the key only into the password field on your server. Never put it in a URL, chat or OAuth client secret field.
+4. Approve and try “List my coding sessions.” Existing API key clients can keep using their current headers.
+
+Access tokens expire after 15 minutes. Refresh tokens rotate on use and expire 30 days after sign-in. Reusing an old refresh token ends that client's grant. Each client has one active grant. Run `agent-remote oauth-clients` to list approvals and `agent-remote oauth-clients --revoke CLIENT_ID` to remove one registration and its tokens. Rotating the server key also invalidates OAuth tokens for that access level. Keep `~/.config/agent-remote-mcp/oauth.sqlite3` private (mode `600`). It holds client registrations, including client secrets for confidential clients, and hashes of issued tokens.
 
 ### Stable Cloudflare URL
 
@@ -129,7 +147,7 @@ agent-remote share --read-only --hostname mcp.example.com \
   --tunnel-credentials ~/.cloudflared/YOUR-TUNNEL-ID.json
 ```
 
-`share` routes only `/mcp` on that hostname to the local server. Other paths return `404`. Wait for the verified `Add to Claude` link. The tunnel credentials stay on your computer. Claude uses the Agent Remote API key.
+`share` routes `/mcp` and, when enabled, the OAuth endpoints on that hostname to the local server. Other paths return `404`. Wait for the verified `Add to Claude` link. The tunnel credentials stay on your computer. Claude uses the Agent Remote API key.
 
 #### Manage the tunnel in the Cloudflare dashboard
 
@@ -208,7 +226,7 @@ Use HTTPS for remote destinations. Commands run directly without a shell. Keep u
 
 ## Access and privacy
 
-The server generates a separate random 256-bit key per access level in `~/.config/agent-remote-mcp/` with file permissions `0600`. At startup it prints the command to retrieve the right key. Configure the client to send exactly one header on every request, either `X-API-Key` or `Authorization: Bearer <key>`. A missing or incorrect key gets `401` before tool discovery.
+The server generates a separate random 256-bit key per access level in `~/.config/agent-remote-mcp/` with file permissions `0600`. At startup it prints the command to retrieve the right key. For direct key authentication, configure the client to send exactly one header on every MCP request, either `X-API-Key` or `Authorization: Bearer <key>`. A request without valid credentials gets `401` before tool discovery.
 
 | Server mode | Key command | Access |
 | --- | --- | --- |

@@ -76,6 +76,10 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("<untrusted>", page.text)
         self.assertNotIn(self.key, page.text + url)
         self.assertIn("frame-ancestors 'none'", page.headers["content-security-policy"])
+        self.assertIn("img-src 'self'", page.headers["content-security-policy"])
+        self.assertIn('<img src="/icon.svg"', page.text)
+        self.assertIn('href="/favicon.ico"', page.text)
+        self.assertIn('rel="apple-touch-icon" href="/apple-touch-icon.png"', page.text)
         return parse_qs(urlsplit(url).query)["request"][0]
 
     async def code(self, client):
@@ -112,6 +116,28 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
             "/mcp", headers={"Authorization": "Bearer " + value}
         )
         self.assertEqual(response.status_code, status, response.text)
+
+    async def test_public_icon_routes_are_exact_and_read_only(self):
+        for size in [32, 64, 180, 192, 512]:
+            path = "/apple-touch-icon.png" if size == 180 else f"/icon-{size}.png"
+            result = await self.http.get(path)
+            self.assertEqual(result.headers["content-type"], "image/png")
+            self.assertEqual(result.content[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(result.content[16:24], size.to_bytes(4, "big") * 2)
+            self.assertEqual((await self.http.head(path)).status_code, 200)
+        ico = await self.http.get("/favicon.ico")
+        self.assertEqual(ico.headers["content-type"], "image/x-icon")
+        self.assertEqual(ico.content[:6], b"\0\0\1\0\3\0")
+        self.assertEqual(set(ico.content[6:54:16]), {16, 32, 48})
+        svg = await self.http.get("/icon.svg")
+        self.assertEqual(svg.headers["content-type"], "image/svg+xml")
+        self.assertEqual(svg.headers["x-content-type-options"], "nosniff")
+        self.assertIn("sandbox", svg.headers["content-security-policy"])
+        self.assertIn("<svg", svg.text)
+        self.assertEqual((await self.http.post("/icon.svg")).status_code, 405)
+        for path in ("/icon-128.png", "/icon.svg/extra", "/icons/icon.svg", "/faviconXico"):
+            self.assertEqual((await self.http.get(path)).status_code, 404)
+        self.assertEqual((await self.http.get("/mcp")).status_code, 401)
 
     async def test_discovery_and_existing_key(self):
         response = await self.http.get("/mcp")

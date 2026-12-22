@@ -131,6 +131,12 @@ Replace `--read-only` with `--allow-control` on both commands for agent control.
 
 Access tokens expire after 15 minutes. Refresh tokens rotate on use and expire 30 days after sign-in. Reusing an old refresh token ends that client's grant. Each client has one active grant. Run `agent-remote oauth-clients` to list approvals and `agent-remote oauth-clients --revoke CLIENT_ID` to remove one registration and its tokens. Rotating the server key also invalidates OAuth tokens for that access level. Keep `~/.config/agent-remote-mcp/oauth.sqlite3` private (mode `600`). It holds client registrations, including client secrets for confidential clients, and hashes of issued tokens.
 
+### Server icon
+
+Clients can read `serverInfo.icons` during MCP initialization. With `--oauth-hostname`, the server advertises SVG and PNG files on the configured HTTPS origin. Other transports embed a 64 px PNG. If your client lets you upload a logo, use the [512 px PNG](src/agent_remote_mcp/icons/icon-512.png).
+
+Named tunnels include the public icons automatically when OAuth is enabled. Restart both `serve` and `share` after upgrading. If you manage your own HTTPS proxy, allow GET and HEAD for `/icon.svg`, `/icon-32.png`, `/icon-64.png`, `/icon-192.png`, `/icon-512.png`, `/favicon.ico` and `/apple-touch-icon.png`.
+
 ### Stable Cloudflare URL
 
 A [named tunnel](https://developers.cloudflare.com/tunnel/concepts/) keeps the same address across restarts. Use a dedicated hostname and choose where to manage the tunnel.

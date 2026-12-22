@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 from . import SERVER_NAME
+from .branding import ICON_PATHS
 from .http import ACCESS_HEADER, CHALLENGE, Access, oauth_challenge, validate_hostname
 from .local import run
 
@@ -151,7 +152,7 @@ def tunnel_ready(port: int) -> bool:
 
 
 async def share_named(port: int, access: Access, credentials: Path, hostname: str) -> None:
-    """Use a locally managed tunnel, restricted to one hostname and the MCP path."""
+    """Expose only MCP and the configured OAuth origin's public paths."""
     validate_hostname(hostname)
     path = private_file(credentials)
     try:
@@ -167,7 +168,11 @@ async def share_named(port: int, access: Access, credentials: Path, hostname: st
     if oauth_host:
         if oauth_host != hostname:
             raise ValueError("OAuth hostname must match the tunnel hostname.")
-        route = r"^/(mcp|authorize|login|register|token|revoke|\.well-known/oauth-(authorization-server|protected-resource(/mcp)?))$"
+        icons = "|".join(re.escape(path[1:]) for path in ICON_PATHS)
+        route = (
+            rf"^/(mcp|{icons}|authorize|login|register|token|revoke|"
+            r"\.well-known/oauth-(authorization-server|protected-resource(/mcp)?))$"
+        )
     config = {
         "tunnel": str(tunnel_id),
         "credentials-file": str(path),

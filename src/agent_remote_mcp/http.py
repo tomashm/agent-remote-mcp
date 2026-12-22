@@ -109,7 +109,8 @@ def authenticated(app: ASGIApp, access: Access, oauth_hostname: str | None = Non
                 headers["cache-control"] = "no-store"
                 if scope["path"] == "/login":
                     headers["content-security-policy"] = (
-                        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+                        "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
+                        "frame-ancestors 'none'; base-uri 'none'"
                     )
                     headers["referrer-policy"] = "same-origin"
                     headers["x-content-type-options"] = "nosniff"

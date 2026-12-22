@@ -446,8 +446,41 @@ class SharingTests(unittest.TestCase):
             time.sleep(0.03)
         config = json.loads((self.project / "config").read_text())
         pattern = config["ingress"][0]["path"]
+        key = (self.home / ".config/agent-remote-mcp/read-only-key").read_text().strip()
+        with httpx.Client(base_url=f"http://127.0.0.1:{self.port}", trust_env=False) as client:
+            response = client.post(
+                "/mcp",
+                headers={
+                    "X-API-Key": key,
+                    "Accept": "application/json, text/event-stream",
+                    "X-Forwarded-Host": "untrusted.example",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1"},
+                    },
+                },
+            )
+            icons = response.json()["result"]["serverInfo"]["icons"]
+            self.assertEqual(
+                {i["sizes"][0] for i in icons}, {"32x32", "64x64", "192x192", "512x512", "any"}
+            )
+            for icon in icons:
+                self.assertTrue(icon["src"].startswith("https://mcp.example.com/"))
+                path = icon["src"].removeprefix("https://mcp.example.com")
+                self.assertRegex(path, pattern)
+                image = client.get(path)
+                self.assertEqual(image.status_code, 200)
+                self.assertEqual(image.headers["content-type"], icon["mimeType"])
         for path in [
             "/mcp",
+            "/favicon.ico",
+            "/apple-touch-icon.png",
             "/token",
             "/authorize",
             "/register",
@@ -458,7 +491,16 @@ class SharingTests(unittest.TestCase):
             "/.well-known/oauth-authorization-server",
         ]:
             self.assertRegex(path, pattern)
-        for path in ["/", "/login/other", "/token/test", "/.well-known/other", "/mcp/private"]:
+        for path in [
+            "/",
+            "/login/other",
+            "/token/test",
+            "/.well-known/other",
+            "/mcp/private",
+            "/icon-128.png",
+            "/iconXsvg",
+            "/icons/icon.svg",
+        ]:
             self.assertNotRegex(path, pattern)
         self.assertEqual(config["ingress"][1], {"service": "http_status:404"})
 

@@ -30,6 +30,7 @@ from starlette.routing import Route, Router
 from starlette.types import ASGIApp, Message
 
 from . import SERVER_NAME
+from .branding import icon_routes
 from .http import Access, read_key
 from .oauth import METHODS, Provider, callback
 
@@ -88,13 +89,16 @@ async def login(request: Request, provider: Provider) -> Response:
     return HTMLResponse(f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Connect to {SERVER_NAME}</title>
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" type="image/svg+xml" href="/icon.svg" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
 <style>
 :root{{color-scheme:light dark;font:17px/1.5 system-ui}}main{{max-width:27rem;margin:9vh auto;padding:1.3rem}}
 h1{{font-size:1.6rem}}small{{overflow-wrap:anywhere}}input,button{{font:inherit;padding:.7rem;border:1px solid #8888;border-radius:.55rem}}
 input{{box-sizing:border-box;width:100%;margin:.4rem 0 1.1rem}}button{{cursor:pointer}}
 button[value=approve]{{background:#14634f;color:white;margin-right:.4rem}}
 </style>
-<main><strong>{SERVER_NAME}</strong>
+<main><strong style="display:flex;align-items:center;gap:.65rem"><img src="/icon.svg" alt="" width="40" height="40">{SERVER_NAME}</strong>
 <h1>Connect {callback(uri)}?</h1>
 <p>{rights} across all projects configured on this server.</p>
 <p><small>Return to {escape(uri)}<br>Client ID {escape(row["client"])}</small></p>
@@ -221,6 +225,7 @@ def endpoints(provider: Provider) -> ASGIApp:
     )
     routes = [
         resource,
+        *icon_routes(),
         Route(DISCOVERY, resource.endpoint, methods=["GET", "OPTIONS"]),
         Route("/.well-known/oauth-authorization-server", handle),
         Route("/authorize", handle, methods=["GET", "POST"]),

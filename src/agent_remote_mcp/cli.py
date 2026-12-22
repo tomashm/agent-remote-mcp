@@ -224,6 +224,7 @@ def main() -> None:
         server = build_server(
             backend,
             read_only=mode is Access.READ,
+            oauth_hostname=args.oauth_hostname if args.command == "serve" else None,
             vpn_host=address if args.command == "serve" and args.vpn is not None else None,
             notifications=notifications,
         )

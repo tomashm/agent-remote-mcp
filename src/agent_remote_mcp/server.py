@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from . import SERVER_NAME, projects
 from .backend import Agent, State, validate_prompt
+from .branding import server_icons
 from .http import ORIGINS
 from .notifications import Notifications
 from .sessions import Sessions
@@ -90,12 +91,14 @@ def build_server(
     backend: Sessions,
     *,
     read_only: bool = False,
+    oauth_hostname: str | None = None,
     vpn_host: str | None = None,
     notifications: Notifications | None = None,
 ) -> FastMCP:
     roots = backend.roots
     server = FastMCP(
         SERVER_NAME,
+        icons=server_icons(oauth_hostname),
         instructions=GUIDE,
         stateless_http=True,
         json_response=True,

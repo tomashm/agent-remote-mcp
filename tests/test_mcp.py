@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import secrets
@@ -482,7 +483,11 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
             env={"HOME": str(home)},
         )
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
-            await client.initialize()
+            info = await client.initialize()
+            (icon,) = info.serverInfo.icons or []
+            prefix, data = icon.src.split(",", 1)
+            self.assertEqual(prefix, "data:image/png;base64")
+            self.assertTrue(base64.b64decode(data, validate=True).startswith(b"\x89PNG\r\n\x1a\n"))
             result = await client.list_tools()
             self.assertEqual({t.name for t in result.tools}, READ)
             for tool in result.tools:

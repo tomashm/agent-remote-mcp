@@ -354,6 +354,43 @@ class SharingTests(unittest.TestCase):
             (self.home / "steps").read_text().splitlines(), ["login", "create", "route"]
         )
 
+    def test_control_hints_update_over_http_after_restart(self):
+        flags = ("--allow-control", "--oauth-hostname", "mcp.example.com")
+        server = self.local_server(*flags)
+        directory = self.home / ".config/agent-remote-mcp"
+        key = (directory / Access.CONTROL.path.name).read_text().strip()
+        headers = {
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json, text/event-stream",
+        }
+        with httpx.Client(headers=headers, trust_env=False) as client:
+
+            def tools():
+                response = client.post(
+                    f"http://127.0.0.1:{self.port}/mcp",
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                return {tool["name"]: tool for tool in response.json()["result"]["tools"]}
+
+            before = tools()
+            self.stop(server)
+            config = directory / "spawn.toml"
+            config.write_text(
+                "".join(f"[{a}]\nskip_permissions = true\n" for a in ("claude", "codex", "agy"))
+            )
+            config.chmod(0o600)
+            self.local_server(*flags)
+            after = tools()
+
+        for name in ("send_message", "spawn_agent", "interrupt_session"):
+            self.assertIs(before[name]["annotations"]["destructiveHint"], True)
+            self.assertIs(after[name]["annotations"]["destructiveHint"], False)
+            self.assertIs(after[name]["annotations"]["readOnlyHint"], False)
+            before[name]["annotations"]["destructiveHint"] = False
+        self.assertEqual(before, after)
+
     def test_oauth_tool_discovery_survives_a_process_restart(self):
         hostname = "mcp.example.com"
         origin = "https://" + hostname

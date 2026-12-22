@@ -20,6 +20,12 @@ Run `agent-remote doctor` from the same directory and environment as the server.
 - If an agent never registers, look for a local sign-in, trust or approval prompt. Check `list_sessions` before retrying a launch. Check `read_session` before resending a message.
 - If a notification never arrives, check [the private configuration](notifications.md), restart the server and request a new watch. Watches expire when the server stops.
 
+## Claude still asks for approval
+
+Claude can keep an old tool list after a server restart. In Claude Desktop, open `Plugins`, select the connector and choose `… → Refresh tools list`. Under `Permissions`, check each tool's description and saved permission.
+
+Claude groups tools that can make changes under `Write/delete tools`, including tools with `destructiveHint: false`. To check the server's [approval hints](spawn.md#mcp-approval-prompts), inspect the `annotations` in an authenticated MCP `tools/list` response. Claude decides when to ask for approval.
+
 ## After sleep
 
 The computer must be awake to answer requests. Restart `agent-remote serve --online` if the connection does not recover. A [saved tunnel](tunnels.md#saved-tunnel) keeps its address. A Quick Tunnel gets a new address, so update the connector.

@@ -139,6 +139,18 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.http.get(path)).status_code, 404)
         self.assertEqual((await self.http.get("/mcp")).status_code, 401)
 
+    async def test_cross_origin_image_loading_is_limited_to_public_icons(self):
+        headers = {"Origin": "https://chatgpt.com"}
+        for path in ("/icon-64.png", "/icon.svg", "/favicon.ico", "/apple-touch-icon.png"):
+            image = await self.http.get(path, headers=headers)
+            self.assertEqual(image.headers["access-control-allow-origin"], "*")
+            self.assertEqual(image.headers["cross-origin-resource-policy"], "cross-origin")
+            self.assertNotIn("access-control-allow-credentials", image.headers)
+        for path in ("/mcp", "/login", "/icon-64.png/extra"):
+            response = await self.http.get(path, headers=headers)
+            self.assertNotIn("access-control-allow-origin", response.headers)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+
     async def test_discovery_and_existing_key(self):
         response = await self.http.get("/mcp")
         self.assertEqual(response.status_code, 401)

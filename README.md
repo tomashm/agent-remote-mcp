@@ -133,7 +133,7 @@ Access tokens expire after 15 minutes. Refresh tokens rotate on use and expire 3
 
 ### Server icon
 
-Clients can read `serverInfo.icons` during MCP initialization. With `--oauth-hostname`, the server advertises SVG and PNG files on the configured HTTPS origin. Other transports embed a 64 px PNG. If your client lets you upload a logo, use the [512 px PNG](src/agent_remote_mcp/icons/icon-512.png).
+The first entry in `serverInfo.icons` embeds a 64 px PNG so clients can display it without a separate download. With `--oauth-hostname`, the server also advertises 32, 192 and 512 px PNGs on the configured HTTPS origin. Browsers can load the public icons across origins without credentials. If your client lets you upload a logo, use the [512 px PNG](src/agent_remote_mcp/icons/icon-512.png).
 
 Named tunnels include the public icons automatically when OAuth is enabled. Restart both `serve` and `share` after upgrading. If you manage your own HTTPS proxy, allow GET and HEAD for `/icon.svg`, `/icon-32.png`, `/icon-64.png`, `/icon-192.png`, `/icon-512.png`, `/favicon.ico` and `/apple-touch-icon.png`.
 

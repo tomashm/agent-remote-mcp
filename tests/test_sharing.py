@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import signal
@@ -466,11 +467,17 @@ class SharingTests(unittest.TestCase):
                     },
                 },
             )
-            icons = response.json()["result"]["serverInfo"]["icons"]
+            default, *icons = response.json()["result"]["serverInfo"]["icons"]
+            self.assertEqual(default["sizes"], ["64x64"])
+            self.assertEqual(default["mimeType"], "image/png")
+            prefix, data = default["src"].split(",", 1)
+            self.assertEqual(prefix, "data:image/png;base64")
             self.assertEqual(
-                {i["sizes"][0] for i in icons}, {"32x32", "64x64", "192x192", "512x512", "any"}
+                base64.b64decode(data, validate=True), client.get("/icon-64.png").content
             )
+            self.assertEqual({i["sizes"][0] for i in icons}, {"32x32", "192x192", "512x512"})
             for icon in icons:
+                self.assertEqual(icon["mimeType"], "image/png")
                 self.assertTrue(icon["src"].startswith("https://mcp.example.com/"))
                 path = icon["src"].removeprefix("https://mcp.example.com")
                 self.assertRegex(path, pattern)
@@ -479,6 +486,8 @@ class SharingTests(unittest.TestCase):
                 self.assertEqual(image.headers["content-type"], icon["mimeType"])
         for path in [
             "/mcp",
+            "/icon-64.png",
+            "/icon.svg",
             "/favicon.ico",
             "/apple-touch-icon.png",
             "/token",

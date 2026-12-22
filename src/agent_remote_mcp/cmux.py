@@ -4,17 +4,71 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
+import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
-from .backend import AGENTS, Live, State, Terminal, timestamp, uuid
+from .backend import AGENTS, Agent, Live, State, Terminal, timestamp, uuid
 from .local import cmux, cmux_path, rpc, run
 
 
 class InboxUnavailable(ValueError):
     """The server cannot track a direct reply. Session reads may still work."""
+
+
+def spawn(root: Path, agent: Agent, task: str, extra_args: tuple[str, ...]) -> Live | None:
+    """Only fall back before submitting a workspace creation request."""
+    try:
+        if rpc("system.ping").get("pong") is not True:
+            return None
+    except (OSError, ValueError):
+        return None
+
+    prompt = [f"--prompt-interactive={task}"] if agent == "agy" else ["--", task]
+    # Pass only trusted paths through the shell. The one-use file also prevents
+    # a restored workspace from submitting the same task again.
+    with tempfile.TemporaryDirectory() as directory:
+        payload = Path(directory) / "launch.json"
+        payload.write_text(json.dumps([str(root), [agent, *extra_args, *prompt]]))
+        launcher = Path(__file__).with_name("_launch.py")
+        command = shlex.join([sys.executable, "-I", str(launcher), str(payload)])
+        try:
+            workspace = rpc(
+                "workspace.create",
+                title=f"{root.name} · {agent}",
+                cwd=str(root),
+                initial_command=command,
+                focus=False,
+            )
+        except (OSError, ValueError) as exc:
+            raise ValueError("Launch unconfirmed. Check cmux before retrying.") from exc
+        surface = workspace.get("surface_id")
+        if not isinstance(surface, str) or not uuid(surface):
+            raise ValueError("Missing launch surface. Check cmux before retrying.")
+
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                row = next((s for s in discover() if target(s) == surface), None)
+                if row and input_state(row).get("agent"):
+                    break
+            except (OSError, ValueError, KeyError):
+                # The terminal can be visible before its agent hooks register.
+                pass
+            time.sleep(0.4)
+        else:
+            raise ValueError(
+                "Agent not registered. Check the new cmux workspace for local prompts "
+                "and list sessions before retrying."
+            )
+    if row.agent != agent or row.cwd != root:
+        raise ValueError("Unexpected agent or project. Check cmux before retrying.")
+    return row
 
 
 def external_inbox(*, create: bool) -> dict[str, str]:

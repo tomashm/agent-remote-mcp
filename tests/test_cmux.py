@@ -1,5 +1,8 @@
 import json
 import os
+import shlex
+import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -57,6 +60,84 @@ class AgentTests(unittest.TestCase):
         self.hub = Sessions(self.roots, "cmux")
         self.enterContext(patch("agent_remote_mcp.sessions.claude_sessions", return_value=[]))
         self.enterContext(patch("agent_remote_mcp.codex.discover", return_value=[]))
+
+    def test_interactive_launch_uses_terminal_path_and_literal_arguments(self):
+        task = "--help\n'quoted' $(touch should-not-run)\t$HOME"
+        flags = ("--model", "test model")
+        bundle = self.home / "bundle"
+        bundle.mkdir()
+        env = {"PATH": str(self.home), "CMUX_BUNDLED_CLI_PATH": str(bundle / "cmux")}
+
+        def respond(method, **params):
+            if method == "system.ping":
+                return {"pong": True}
+            if method == "surface.input_state":
+                return INPUT
+            self.assertEqual(method, "workspace.create")
+            self.assertFalse(params["focus"])
+            self.assertEqual(params["cwd"], str(self.root))
+            self.assertNotIn(task, json.dumps(params))
+            self.assertNotIn(flags[1], params["initial_command"])
+            command = shlex.split(params["initial_command"])
+            result = subprocess.check_output(command, cwd=self.root, env=env)
+            self.assertEqual(json.loads(result), [*flags, *prompt])
+            self.assertFalse(Path(command[-1]).exists())
+            return {"surface_id": SURFACE}
+
+        for agent in ("claude", "codex", "agy"):
+            program = (bundle if agent == "agy" else self.home) / agent
+            program.write_text(
+                f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n"
+            )
+            program.chmod(0o700)
+            prompt = [f"--prompt-interactive={task}"] if agent == "agy" else ["--", task]
+            self.hub.direct.spawn_args = {agent: flags}
+            row = {**self.row, "agent": agent}
+            other = {**row, "surface_id": str(uuid4()), "session_id": str(uuid4())}
+            with (
+                self.subTest(agent=agent),
+                patch.object(cmux, "rpc", side_effect=respond),
+                patch.object(cmux, "active_rows", side_effect=[[other], [other, row], [row]]),
+                patch.object(cmux.time, "sleep"),
+            ):
+                launch = self.hub.spawn("project", agent, task)
+                self.assertEqual(launch["launch_id"], f"{agent}/{UID}")
+                self.assertTrue(launch["has_screen"] and launch["can_send"])
+                (listed,), _ = self.hub.list_sessions(False)
+                self.assertEqual(listed["id"], launch["launch_id"])
+                self.assertFalse(self.hub.direct.jobs)
+                self.assertFalse((self.root / "should-not-run").exists())
+
+    def test_offline_fallback_never_retries_an_uncertain_launch(self):
+        ping = {"pong": True}
+        with (
+            patch.object(self.hub.direct, "spawn") as direct,
+            patch.object(cmux, "rpc") as rpc,
+        ):
+            rpc.side_effect = ValueError("offline")
+            self.hub.spawn("project", "codex", "test")
+            direct.assert_called_once_with(self.root, "codex", "test")
+            direct.reset_mock()
+            for result in (ValueError("timeout"), {}, {"surface_id": "bad"}):
+                rpc.side_effect = [ping, result]
+                with self.assertRaisesRegex(ValueError, "before retrying"):
+                    self.hub.spawn("project", "codex", "test")
+            rpc.side_effect = [ping, {"surface_id": SURFACE}]
+            with (
+                patch.object(cmux.time, "monotonic", side_effect=[0, 16]),
+                self.assertRaisesRegex(ValueError, "not registered"),
+            ):
+                self.hub.spawn("project", "codex", "test")
+            direct.assert_not_called()
+
+    def test_launch_refuses_another_agent_or_project_on_the_same_surface(self):
+        for row in ({**self.row, "agent": "agy"}, {**self.row, "cwd": str(self.home)}):
+            with (
+                patch.object(cmux, "rpc", side_effect=[{"pong": True}, INPUT, INPUT]),
+                patch.object(cmux, "active_rows", return_value=[row]),
+                self.assertRaisesRegex(ValueError, "Unexpected agent or project"),
+            ):
+                self.hub.spawn("project", "codex", "test")
 
     def test_registry_joins_live_terminals_and_prefers_active_row(self):
         old = {

@@ -51,6 +51,8 @@ def load_spawn_args() -> dict[Agent, tuple[str, ...]]:
             reserved.update({"--json", "--cd", "-C", "--last"})
         else:
             reserved.update({"-r", "-c", "-p", "--print", "--conversation", "--prompt"})
+        if agent == "agy":
+            reserved.update({"-i", "--prompt-interactive"})
         if (args and not args[0].startswith("-")) or any(
             "\0" in arg or arg.partition("=")[0] in reserved for arg in args
         ):

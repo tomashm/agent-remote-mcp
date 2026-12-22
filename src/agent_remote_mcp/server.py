@@ -283,12 +283,11 @@ def build_server(
         agent: Agent,
         task: Annotated[str, Field(min_length=1, max_length=8000)],
     ) -> Launch:
-        """Start a native CLI turn in the selected checkout. Can incur usage and change
-        files. Use the returned launch_id to check, continue or interrupt this session."""
+        """Start an agent in the selected checkout. With cmux, opens an interactive
+        workspace. Otherwise runs a background turn. Can incur usage and change files.
+        Use launch_id to check, continue or interrupt. Check list_sessions before retrying."""
         validate_prompt(task)
-        state = await asyncio.to_thread(
-            backend.direct.spawn, projects.get_project(roots, project), agent, task
-        )
+        state = await asyncio.to_thread(backend.spawn, project, agent, task)
         return Launch.model_validate(state)
 
     @server.tool(annotations=WRITE)

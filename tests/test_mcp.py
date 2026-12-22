@@ -22,6 +22,7 @@ from test_direct import install_stubs
 
 from agent_remote_mcp.backend import Live, Terminal
 from agent_remote_mcp.http import Access, authenticated, load_key
+from agent_remote_mcp.notifications import Command, Config, Notifications
 from agent_remote_mcp.server import build_server
 from agent_remote_mcp.sessions import Sessions
 from agent_remote_mcp.sharing import check_local
@@ -37,6 +38,46 @@ READ = {
     "search_code",
 }
 WRITE = {"send_message", "spawn_agent", "interrupt_session"}
+
+
+class InteractiveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cmux_launch_id_works_across_tools(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        hub = Sessions({root.name: root}, "cmux")
+        config = Config(notifiers=[Command(type="command", argv=["/bin/echo"])])
+        notifications = Notifications(hub, config)
+        server = build_server(hub, notifications=notifications)
+        terminal = Terminal("cmux", "surface", "workspace", True)
+        session = Live("codex", "thread", root, "task", "working", terminal=terminal)
+
+        async def call(name, **arguments):
+            result = await server.call_tool(name, arguments)
+            assert isinstance(result, tuple)
+            return result[1]
+
+        receipt = {"session_id": session.id, "message_id": "deadbeef", "delivery": "queued"}
+        with (
+            patch("agent_remote_mcp.cmux.spawn", return_value=session),
+            patch.object(hub, "external", return_value=({session.id: (session, root)}, [])),
+            patch("agent_remote_mcp.cmux.input_state", return_value={"agent": True}),
+            patch("agent_remote_mcp.cmux.screen", return_value="working"),
+            patch("agent_remote_mcp.cmux.message", return_value=receipt),
+            patch("agent_remote_mcp.cmux.delivery", return_value={"delivery": "queued"}) as inbox,
+            patch("agent_remote_mcp.notifications.send") as send,
+        ):
+            launch = await call("spawn_agent", project=root.name, agent="codex", task="test")
+            sid = launch["launch_id"]
+            self.assertEqual(sid, session.id)
+            details = await call("read_session", session_id=sid, include_screen=True)
+            self.assertEqual(details["screen"], "working")
+            sent = await call("send_message", session_id=sid, text="progress?")
+            follow = {"session_id": sid, "message_id": sent["message_id"]}
+            await call("notify_when_done", **follow)
+            inbox.return_value = {"delivery": "read", "direct_replies": [{"text": "done"}]}
+            reply = await call("wait_for_session", **follow)
+            self.assertEqual(reply["direct_replies"][0]["text"], "done")
+            notifications.check()
+            send.assert_called_once_with(config.notifiers[0], "task · replied", "done")
 
 
 class WaitTests(unittest.IsolatedAsyncioTestCase):

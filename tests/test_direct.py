@@ -167,6 +167,8 @@ class NativeTests(unittest.TestCase):
             '[codex]\nextra_args = ["--cd=private-value"]',
             '[claude]\nextra_args = ["--resume", "private-value"]',
             '[agy]\nextra_args = ["--input-format", "private-value"]',
+            '[agy]\nextra_args = ["--prompt-interactive=private-value"]',
+            '[agy]\nextra_args = ["-i", "private-value"]',
             '[agy]\nextra_args = ["private-value"]',
             '[claude]\nextra_args = ["--model", "\\u0000"]',
         ]:

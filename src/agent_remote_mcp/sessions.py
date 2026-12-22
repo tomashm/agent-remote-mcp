@@ -6,9 +6,10 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import cmux, codex, herdr, hooks, transcripts
-from .backend import Adapter, Live, State, project_root, timestamp, uuid
+from .backend import Adapter, Agent, Live, State, project_root, timestamp, uuid
 from .direct import Direct
 from .local import run
+from .projects import get_project
 
 CLAUDE_STATES: dict[str, State] = {
     "idle": "idle",
@@ -141,6 +142,16 @@ class Sessions:
         self.roots = roots
         self.adapter = adapter
         self.direct = Direct(roots)
+
+    def spawn(self, project: str, agent: Agent, task: str) -> dict:
+        root = get_project(self.roots, project)
+        if self.adapter == "cmux":
+            if self.direct.closed:
+                raise ValueError("The server is shutting down.")
+            session = cmux.spawn(root, agent, task, self.direct.spawn_args.get(agent, ()))
+            if session is not None:
+                return {**describe(session, root), "launch_id": session.id}
+        return self.direct.spawn(root, agent, task)
 
     def external(self) -> tuple[dict[str, tuple[Live, Path]], list[str]]:
         rows, warnings = discover(self.adapter, self.roots)

@@ -46,7 +46,7 @@ When adding a [custom MCP server in ChatGPT](https://chatgpt.com/plugins), paste
 | Client on your [Tailscale](#private-vpn) network | `agent-remote serve --vpn tailscale` |
 | Client on [Nebula or another VPN](#private-vpn) | `agent-remote serve --vpn 192.168.100.23` using this computer's VPN IP |
 
-Plain `serve` listens only at `http://127.0.0.1:8377/mcp`. Online mode adds a public Cloudflare Tunnel to that local server. VPN mode binds only to the selected IP. Every MCP request needs the [key for the selected access level](#access-and-privacy) or an approved OAuth access token. Remote connections start read-only. Use `--port` to change the local port. Ctrl-C stops the server, its active CLI turns and any tunnel it started.
+Plain `serve` listens only at `http://127.0.0.1:8377/mcp`. Online mode adds a public Cloudflare Tunnel to that local server. VPN mode binds only to the selected IP. Every MCP request needs the [key for the selected access level](#access-and-privacy) or an approved OAuth access token. Remote connections start read-only. Use `--port` to change the local port. Ctrl-C stops the server, its background turns and any tunnel it started. Interactive terminals stay open.
 
 An MCP client on this computer can also start the server directly over stdio. This option needs no tunnel or API key.
 
@@ -68,7 +68,7 @@ If the client launches with a minimal `PATH`, give it the full executable path a
 | Command | What it reaches |
 | --- | --- |
 | `agent-remote serve` | Native CLI turns, active Claude Code sessions, loaded local Codex threads and optional hook reports. |
-| `agent-remote serve --adapter cmux` | Everything above plus existing [cmux](https://cmux.com/) terminals with agent integration. |
+| `agent-remote serve --adapter cmux` | Everything above plus existing [cmux](https://cmux.com/) terminals and new interactive workspaces. |
 | `agent-remote serve --adapter herdr` | Native support plus existing [Herdr](https://herdr.dev/) agent panes. Start inside Herdr. |
 
 Run one configuration. The default stays native even inside a terminal multiplexer. Use the same flags with `doctor` and `stdio`.
@@ -80,9 +80,13 @@ Run one configuration. The default stays native even inside a terminal multiplex
 
 ### How control works
 
-`spawn_agent` starts a native CLI turn in the selected working copy and returns immediately. The server keeps the last five replies in memory and uses the conversation ID for follow-ups. These handles last until the server stops.
+With `--adapter cmux`, `spawn_agent` opens a new workspace named for the project and agent without moving focus. It waits for the agent to register on that terminal and returns the same ID as `list_sessions`. Use it to send a follow-up during a turn, read the screen, wait for replies or request a notification. Interactive sessions stay in cmux when the server restarts.
 
-| Agent | New sessions | Existing sessions |
+If the agent does not register within 15 seconds, check the new workspace for sign-in or project trust prompts. Check `list_sessions` before retrying. Once the server requests a workspace, it never submits a second copy of the task automatically.
+
+Native mode, Herdr and an unreachable cmux use background turns. The server keeps the last five replies in memory and uses the conversation ID for follow-ups between turns. Background handles last until the server stops.
+
+| Agent | Background turns | Interactive sessions |
 | --- | --- | --- |
 | Claude Code | `claude -p` and `--resume` | [`claude agents --json`](https://code.claude.com/docs/en/agent-view) supplies status. Visible replies come from local transcripts. Use a terminal adapter to send or interrupt. |
 | Codex | `codex exec --json` and `exec resume` | The [local app server](https://developers.openai.com/codex/app-server/) supplies loaded threads, replies and interrupts. Messages go through `codex queue`. Standalone terminals can report state through hooks or use an adapter. |
@@ -112,7 +116,7 @@ extra_args = ["--sandbox", "workspace-write"]
 extra_args = ["--effort", "medium"]
 ```
 
-Each array item is one literal argument. Leave prompt input, output format, working directory and resume IDs to the server. Keep secrets out of command-line arguments. These settings apply to `spawn_agent` and every follow-up on its launch ID. Existing interactive sessions keep their own settings. MCP clients cannot supply or override flags.
+Each array item is one literal argument. Leave prompt input, output format, working directory and resume IDs to the server. Keep secrets out of command-line arguments. Both interactive launches and background turns use these settings. The interactive CLI receives the initial task as a process argument, which may be visible to local process monitors. Existing interactive sessions keep their own settings. MCP clients cannot supply or override flags.
 
 Use `skip_permissions = true` only in an isolated environment. Every control client can start agents with these permissions. [Claude Code](https://code.claude.com/docs/en/cli-reference) and [agy](https://antigravity.google/docs/cli/headless/) receive `--dangerously-skip-permissions`. [Codex](https://developers.openai.com/codex/cli/reference/) receives `--dangerously-bypass-approvals-and-sandbox`, which also disables sandboxing. Remove any conflicting `--sandbox` setting first.
 

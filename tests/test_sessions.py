@@ -122,6 +122,80 @@ class ExistingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 hub.send(native.id, "wrong project")
 
+    def test_slash_commands_require_one_printable_line_and_an_idle_terminal(self):
+        hub = Sessions(self.roots, "cmux")
+        session = replace(self.native, agent="codex", loaded=True, terminal=self.term)
+        with (
+            patch.object(hub.direct, "owns", return_value=False) as owns,
+            patch.object(hub.direct, "send") as direct,
+            patch.object(hub, "resolve") as resolve,
+            patch("agent_remote_mcp.codex.message") as queue,
+            patch("agent_remote_mcp.cmux.slash_command") as submit,
+        ):
+            for change in (
+                {"state": "working"},
+                {"state": "needs_input"},
+                {"state": "unknown"},
+                {"terminal": None},
+                {"terminal": replace(self.term, own=True)},
+                {"terminal": replace(self.term, can_prompt=False)},
+            ):
+                resolve.return_value = (replace(session, **change), self.root)
+                with self.assertRaises(ValueError):
+                    hub.send(session.id, "/status")
+            resolve.return_value = (session, self.root)
+            for text in ("/rename a\n/status", "/rename\tb", "/rename \x1b", "/test\u2028x"):
+                with self.assertRaisesRegex(ValueError, "single line"):
+                    hub.send(session.id, text)
+            owns.return_value = True
+            with self.assertRaises(ValueError):
+                hub.send("launch", "/status")
+            direct.assert_not_called()
+            queue.assert_not_called()
+            owns.return_value = False
+            hub.send(session.id, "/src/main.py needs review")
+            queue.assert_called_once_with(session, "/src/main.py needs review")
+            submit.assert_not_called()
+
+    def test_herdr_slash_commands_use_an_empty_prompt_on_the_same_pane(self):
+        hub = Sessions(self.roots, "herdr")
+        terminal = Terminal("herdr", "w2:p1", "w2", True)
+        for agent, prompt in [
+            ("claude", "❯\u00a0"),
+            ("codex", "› \x1b[2mSuggestion\x1b[0m\r\n"),
+            ("agy", "> "),
+        ]:
+            session = replace(self.native, agent=agent, terminal=terminal)
+            with (
+                self.subTest(agent=agent),
+                patch.object(hub, "resolve", return_value=(session, self.root)),
+                patch.object(herdr, "discover", return_value=[session]) as live,
+                patch.object(herdr, "run", return_value=prompt) as read,
+                patch.object(herdr, "command") as invoke,
+            ):
+                hub.send(session.id, "/rename Demo")
+                invoke.assert_called_once_with("agent", "prompt", "w2:p1", "/rename Demo")
+                invoke.reset_mock()
+                for other in [
+                    replace(session, state="working"),
+                    replace(session, pid=55, uid="other"),
+                ]:
+                    live.return_value = [other]
+                    with self.assertRaises(ValueError):
+                        hub.send(session.id, "/rename Demo")
+                live.return_value = [session]
+                for viewport in [
+                    "",
+                    "❯ draft",
+                    "› draft",
+                    "> draft",
+                    prompt.rstrip() + "\n  draft",
+                ]:
+                    read.return_value = viewport
+                    with self.assertRaises(ValueError):
+                        hub.send(session.id, "/rename Demo")
+                invoke.assert_not_called()
+
     def test_herdr_matches_exact_foreground_pid_and_refreshes_before_send(self):
         hub = Sessions(self.roots, "herdr")
         row = self.herdr

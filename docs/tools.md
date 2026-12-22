@@ -17,9 +17,15 @@ Read-only connections expose eight inspection tools. [Enable control](oauth.md#e
 | Tool | Purpose |
 | --- | --- |
 | `spawn_agent` | Start `claude`, `codex` or `agy` in a project. Use the returned `launch_id` as the session ID. |
-| `send_message` | Give one session a follow-up. Use the returned `message_id` with `wait_for_session` when available. |
+| `send_message` | Give one session a follow-up or send a [slash command](#slash-commands). Use the returned `message_id` with `wait_for_session` when available. |
 | `interrupt_session` | Request cancellation of a running turn. Check its subsequent state. |
 | `notify_when_done` | Request one [completion alert](notifications.md) by session ID or launch ID. Pass a `message_id` from `send_message` to follow a specific message. |
+
+## Slash commands
+
+To rename a session, call `send_message` with its exact `session_id` and `text` set to `/rename Demo`. Start with the slash and keep the command on one line. Claude Code, Codex and agy each interpret their own commands.
+
+The session must be idle with an empty prompt in [cmux or Herdr](adapters.md). Commands bypass the message inbox and native queue. A submission has no `message_id`. Check the result with `read_session` and `include_screen` before retrying. A command that opens a menu may need local input.
 
 ## Waiting for a reply
 

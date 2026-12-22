@@ -32,6 +32,22 @@ def validate_prompt(text: str) -> None:
         raise ValueError("Send nonempty text without terminal control characters.")
 
 
+def visible_prompt(agent: Agent, viewport: str) -> str | None:
+    """An absent prompt is distinct from an empty one."""
+    marker = {"claude": "❯", "codex": "›", "agy": ">"}[agent]
+    below = ""
+    for line in reversed(viewport.splitlines()):
+        line = line.lstrip()
+        if line.startswith(marker):
+            value = line[1:].strip()
+            # A multiline draft may start with a blank line above its continuation.
+            if not value and below and not below.startswith("─"):
+                return None
+            return value
+        below = line
+    return None
+
+
 def uuid(value: object) -> str | None:
     if isinstance(value, str):
         try:

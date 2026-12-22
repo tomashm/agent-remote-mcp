@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .backend import AGENTS, Agent, Live, State, Terminal, timestamp, uuid
+from .backend import AGENTS, Agent, Live, State, Terminal, timestamp, uuid, visible_prompt
 from .local import cmux, cmux_path, rpc, run
 
 
@@ -235,11 +235,10 @@ def capabilities(session: Live, summary: dict) -> None:
 
 
 def agy_prompt_empty(viewport: str) -> bool:
-    prompts = re.findall(r"^[ \t]*>(.*)$", viewport, re.MULTILINE)
-    if not prompts:
-        return False
-    last = prompts[-1].strip()
-    return not last or bool(re.fullmatch(r"[\w-]+ mode: .*\(shift\+tab to cycle\)", last))
+    last = visible_prompt("agy", viewport)
+    return last is not None and (
+        not last or bool(re.fullmatch(r"[\w-]+ mode: .*\(shift\+tab to cycle\)", last))
+    )
 
 
 def screen(session: Live) -> str:
@@ -253,6 +252,48 @@ def screen(session: Live) -> str:
     if not empty and not info.get("waiting_on_human") and info.get("lifecycle") != "needsInput":
         raise ValueError("There may be a draft in this terminal. Read replies without the screen.")
     return "\n".join(viewport.splitlines()[-24:])[-4000:]
+
+
+def slash_command(session: Live, text: str) -> None:
+    surface = target(session)
+
+    def check_target(expected_pid: int | None) -> tuple[int, dict]:
+        current = next((s for s in discover() if target(s) == surface), None)
+        if (
+            not current
+            or current.id != session.id
+            or not current.pid
+            or (expected_pid and current.pid != expected_pid)
+            or current.state != "idle"
+            or not current.can_send
+        ):
+            raise ValueError("The live terminal changed. Refresh list_sessions.")
+        info = input_state(session)
+        if (
+            not info.get("agent")
+            or info.get("waiting_on_human")
+            or info.get("lifecycle") not in ("idle", "backgroundWorkPending")
+        ):
+            raise ValueError("Slash commands require an idle agent without a pending prompt.")
+        return current.pid, info
+
+    pid, info = check_target(session.pid)
+    empty = info.get("state") == "empty"
+    if session.agent == "agy" and info.get("state") == "unknown":
+        empty = agy_prompt_empty(run("cmux", "read-screen", "--surface", surface))
+    if not empty or info.get("blocks_typing"):
+        raise ValueError("Slash commands require an empty prompt.")
+
+    # Paste keeps backslash escapes literal. Only press Enter on our own draft.
+    run("cmux", "send", "--surface", surface, "--paste", "--", text)
+    time.sleep(0.25)
+    _, info = check_target(pid)
+    draft = visible_prompt(session.agent, run("cmux", "read-screen", "--surface", surface))
+    known_draft = info.get("state") == "draft" and info.get("draft_length", len(text)) == len(text)
+    untracked = session.agent == "agy" and info.get("state") == "unknown"
+    if draft != text or not (known_draft or untracked):
+        raise ValueError("Command pasted but Enter withheld. Check the terminal before retrying.")
+    run("cmux", "send-key", "--surface", surface, "enter")
 
 
 def message(session: Live, text: str) -> dict:

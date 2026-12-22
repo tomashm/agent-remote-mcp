@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 from uuid import uuid4
 
 from agent_remote_mcp import cmux, transcripts
@@ -60,6 +60,85 @@ class AgentTests(unittest.TestCase):
         self.hub = Sessions(self.roots, "cmux")
         self.enterContext(patch("agent_remote_mcp.sessions.claude_sessions", return_value=[]))
         self.enterContext(patch("agent_remote_mcp.codex.discover", return_value=[]))
+
+    def test_slash_commands_bypass_the_inbox_and_native_queue(self):
+        command = r"/rename Café \n demo"
+        for agent, marker in [("codex", "›"), ("claude", "❯"), ("agy", ">")]:
+            session = replace(self.session, agent=agent, pid=44, state="idle")
+            native = [replace(session, terminal=None, loaded=True)] if agent == "codex" else []
+            idle = {**INPUT, "lifecycle": "idle"}
+            draft = {**idle, "state": "draft", "blocks_typing": True}
+            calls = []
+            if agent == "agy":
+                idle["state"] = draft["state"] = "unknown"
+                calls.append(call("cmux", "read-screen", "--surface", SURFACE))
+            with (
+                self.subTest(agent=agent),
+                patch.object(cmux, "discover", return_value=[session]),
+                patch.object(cmux, "rpc", side_effect=[idle, draft]),
+                patch.object(cmux, "run") as run,
+                patch.object(cmux.time, "sleep"),
+                patch("agent_remote_mcp.codex.discover", return_value=native),
+                patch("agent_remote_mcp.codex.message") as queue,
+                patch.object(cmux, "message") as inbox,
+            ):
+                run.side_effect = (["> "] if agent == "agy" else []) + [
+                    "OK",
+                    f"{marker}\u00a0{command}\n",
+                    "OK",
+                ]
+                receipt = self.hub.send(session.id, command)
+                self.assertNotIn("message_id", receipt)
+                self.assertEqual(receipt["session_id"], session.id)
+                self.assertEqual(
+                    run.call_args_list,
+                    calls
+                    + [
+                        call("cmux", "send", "--surface", SURFACE, "--paste", "--", command),
+                        call("cmux", "read-screen", "--surface", SURFACE),
+                        call("cmux", "send-key", "--surface", SURFACE, "enter"),
+                    ],
+                )
+                queue.assert_not_called()
+                inbox.assert_not_called()
+
+    def test_slash_commands_never_submit_a_draft_or_follow_a_replaced_agent(self):
+        session = replace(self.session, pid=44, state="idle")
+        idle = {**INPUT, "lifecycle": "idle"}
+        draft = {**idle, "state": "draft", "blocks_typing": True}
+        with (
+            patch.object(self.hub, "resolve", return_value=(session, self.root)),
+            patch.object(cmux, "discover", return_value=[session]) as live,
+            patch.object(cmux, "rpc") as rpc,
+            patch.object(cmux, "run") as run,
+            patch.object(cmux.time, "sleep"),
+        ):
+            for change in (
+                draft,
+                {"agent": False},
+                {"waiting_on_human": True},
+                {"blocks_typing": True},
+                {"state": "unknown"},
+                {"lifecycle": "running"},
+            ):
+                rpc.return_value = idle | change
+                with self.assertRaises(ValueError):
+                    self.hub.send(session.id, "/status")
+            run.assert_not_called()
+            for current, after in [
+                (replace(session, pid=45), draft),
+                (replace(session, uid=str(uuid4())), draft),
+                (session, {**draft, "waiting_on_human": True}),
+                (session, draft),
+            ]:
+                live.side_effect = [[session], [current]]
+                rpc.side_effect = [idle, after]
+                run.return_value = "› /status edited"
+                with self.assertRaises(ValueError):
+                    self.hub.send(session.id, "/status")
+                self.assertEqual(run.call_args_list[0].args[1], "send")
+                self.assertNotIn("send-key", [c.args[1] for c in run.call_args_list])
+                run.reset_mock()
 
     def test_interactive_launch_uses_terminal_path_and_literal_arguments(self):
         task = "--help\n'quoted' $(touch should-not-run)\t$HOME"

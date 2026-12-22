@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from secrets import token_hex
 
-from .backend import AGENTS, Agent, Live, State, Terminal, uuid
+from .backend import AGENTS, Agent, Live, State, Terminal, uuid, visible_prompt
 from .local import run
 
 STATES: dict[str, State] = {
@@ -161,6 +161,26 @@ def screen(session: Live, lines: int = 24, visible: bool = True) -> str:
     return run(
         "herdr", "agent", "read", target(session), "--source", source, "--lines", str(lines)
     )[-4000:]
+
+
+def slash_command(session: Live, text: str) -> None:
+    pane = target(session)
+    view = run("herdr", "agent", "read", pane, "--source", "visible", "--format", "ansi")
+    # Codex renders a dim suggestion in an otherwise empty input field.
+    if session.agent == "codex":
+        view = re.sub(r"\x1b\[2m[^\x1b\n]*\x1b\[0m(?=[ \t\r]*$)", "", view, flags=re.MULTILINE)
+    if visible_prompt(session.agent, re.sub(r"\x1b\[[0-9;]*m", "", view)) != "":
+        raise ValueError("Slash commands require an empty prompt.")
+    current = next((s for s in discover() if target(s) == pane), None)
+    if (
+        not current
+        or current.agent != session.agent
+        or (current.id != session.id and not (current.pid and current.pid == session.pid))
+        or not current.can_send
+        or current.state != "idle"
+    ):
+        raise ValueError("The live terminal changed. Refresh list_sessions.")
+    submit(pane, text)
 
 
 def message(session: Live, text: str) -> dict:

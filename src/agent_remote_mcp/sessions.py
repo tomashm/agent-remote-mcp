@@ -1,7 +1,9 @@
 """Combine native sessions with one optional terminal adapter behind the same tools."""
 
 import json
+import re
 import shutil
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -142,6 +144,7 @@ class Sessions:
         self.roots = roots
         self.adapter = adapter
         self.direct = Direct(roots)
+        self._command_lock = threading.Lock()
 
     def spawn(self, project: str, agent: Agent, task: str) -> dict:
         root = get_project(self.roots, project)
@@ -242,6 +245,12 @@ class Sessions:
         return result
 
     def send(self, session_id: str, text: str) -> dict:
+        # Match a CLI command token, leaving paths like /src/main.py as ordinary text.
+        if re.match(r"^/[\w-][\w.:-]*(?=\s|$)", text):
+            if not text.isprintable():
+                raise ValueError("Slash commands require a single line of printable text.")
+            with self._command_lock:
+                return self._slash_command(session_id, text.rstrip())
         if self.direct.owns(session_id):
             return self.direct.send(session_id, text)
         session, _ = self.resolve(session_id)
@@ -254,6 +263,24 @@ class Sessions:
         if session.terminal and session.terminal.adapter == "cmux":
             return cmux.message(session, text)
         return herdr.message(session, text)
+
+    def _slash_command(self, session_id: str, text: str) -> dict:
+        if self.direct.owns(session_id):
+            raise ValueError("Slash commands require an interactive cmux or Herdr session.")
+        session, _ = self.resolve(session_id)
+        terminal = session.terminal
+        if (
+            not terminal
+            or not terminal.can_prompt
+            or not session.can_send
+            or session.state != "idle"
+        ):
+            raise ValueError("Slash commands require an idle, interactive cmux or Herdr session.")
+        if terminal.adapter == "cmux":
+            cmux.slash_command(session, text)
+        else:
+            herdr.slash_command(session, text)
+        return {"session_id": session.id, "delivery": "slash command submitted"}
 
     def interrupt(self, session_id: str) -> dict:
         if self.direct.owns(session_id):

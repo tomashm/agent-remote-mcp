@@ -18,6 +18,7 @@ from agent_remote_mcp.sessions import Sessions
 
 UID = "12345678-0000-4000-8000-0000abcdef12"
 SURFACE = str(uuid4()).upper()
+WORKSPACE = str(uuid4()).upper()
 SENDER = str(uuid4()).upper()
 INPUT = {
     "surface_id": SURFACE,
@@ -66,7 +67,7 @@ class AgentTests(unittest.TestCase):
         for agent, marker in [("codex", "›"), ("claude", "❯"), ("agy", ">")]:
             session = replace(self.session, agent=agent, pid=44, state="idle")
             native = [replace(session, terminal=None, loaded=True)] if agent == "codex" else []
-            idle = {**INPUT, "lifecycle": "idle"}
+            idle = {**INPUT, "lifecycle": "idle", "workspace_id": WORKSPACE}
             draft = {**idle, "state": "draft", "blocks_typing": True}
             calls = []
             if agent == "agy":
@@ -75,19 +76,23 @@ class AgentTests(unittest.TestCase):
             with (
                 self.subTest(agent=agent),
                 patch.object(cmux, "discover", return_value=[session]),
-                patch.object(cmux, "rpc", side_effect=[idle, draft]),
+                patch.object(cmux, "rpc", side_effect=[idle, draft, idle, {}]) as rpc,
                 patch.object(cmux, "run") as run,
                 patch.object(cmux.time, "sleep"),
                 patch("agent_remote_mcp.codex.discover", return_value=native),
                 patch("agent_remote_mcp.codex.message") as queue,
                 patch.object(cmux, "message") as inbox,
             ):
-                run.side_effect = (["> "] if agent == "agy" else []) + [
-                    "OK",
-                    f"{marker}\u00a0{command}\n",
-                    "OK",
-                ]
+                prompt = ["> "] if agent == "agy" else []
+                run.side_effect = prompt + ["OK", f"{marker}\u00a0{command}\n", "OK"] + prompt
                 receipt = self.hub.send(session.id, command)
+                rpc.assert_called_with(
+                    "surface.action",
+                    action="rename",
+                    workspace_id=WORKSPACE,
+                    surface_id=SURFACE,
+                    title=r"Café \n demo",
+                )
                 self.assertNotIn("message_id", receipt)
                 self.assertEqual(receipt["session_id"], session.id)
                 self.assertEqual(
@@ -97,10 +102,61 @@ class AgentTests(unittest.TestCase):
                         call("cmux", "send", "--surface", SURFACE, "--paste", "--", command),
                         call("cmux", "read-screen", "--surface", SURFACE),
                         call("cmux", "send-key", "--surface", SURFACE, "enter"),
-                    ],
+                    ]
+                    + calls,
                 )
                 queue.assert_not_called()
                 inbox.assert_not_called()
+
+    def test_workspace_name_follows_only_its_single_tab_and_only_after_server_launch(self):
+        tab = {"type": "terminal", "id": SURFACE}
+        other = {"type": "browser", "id": str(uuid4())}
+        title = "--example"
+        rename_tab = call(
+            "surface.action",
+            action="rename",
+            workspace_id=WORKSPACE,
+            surface_id=SURFACE,
+            title=title,
+        )
+        rename_workspace = call("workspace.rename", workspace_id=WORKSPACE, title=title)
+        marker = cmux.workspace_marker(WORKSPACE)
+        assert marker
+        for owned, panes, expected in [
+            (False, [[tab]], [rename_tab]),
+            (True, [[tab, other]], [rename_tab]),
+            (True, [[tab], [other]], [rename_tab]),
+            (True, [[other]], [rename_tab]),
+            (True, [[tab]], [rename_tab, rename_workspace]),
+        ]:
+            if owned:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+            workspace = {"id": WORKSPACE, "panes": [{"surfaces": tabs} for tabs in panes]}
+            with (
+                self.subTest(owned=owned, panes=panes),
+                patch.object(cmux, "workspaces", return_value=[workspace]),
+                patch.object(cmux, "rpc") as rpc,
+            ):
+                cmux.sync_name(SURFACE, WORKSPACE, title)
+                self.assertEqual(rpc.call_args_list, expected)
+
+    def test_title_failure_reports_submitted_command_without_replaying_it(self):
+        session = replace(self.session, pid=44, state="idle")
+        idle = {**INPUT, "lifecycle": "idle", "workspace_id": WORKSPACE}
+        draft = {**idle, "state": "draft", "blocks_typing": True}
+        with (
+            patch.object(cmux, "discover", return_value=[session]),
+            patch.object(cmux, "rpc", side_effect=[idle, draft, idle, ValueError("offline")]),
+            patch.object(cmux, "run", side_effect=["OK", "› /rename Demo", "OK"]) as run,
+            patch.object(cmux.time, "sleep"),
+        ):
+            receipt = self.hub.send(session.id, "/rename Demo")
+            self.assertIn("submitted", receipt["delivery"])
+            self.assertIn("Could not confirm cmux titles", receipt["delivery"])
+            self.assertEqual(
+                [c.args[1] for c in run.call_args_list], ["send", "read-screen", "send-key"]
+            )
 
     def test_slash_commands_never_submit_a_draft_or_follow_a_replaced_agent(self):
         session = replace(self.session, pid=44, state="idle")
@@ -161,7 +217,7 @@ class AgentTests(unittest.TestCase):
             result = subprocess.check_output(command, cwd=self.root, env=env)
             self.assertEqual(json.loads(result), [*flags, *prompt])
             self.assertFalse(Path(command[-1]).exists())
-            return {"surface_id": SURFACE}
+            return {"surface_id": SURFACE, "workspace_id": WORKSPACE}
 
         for agent in ("claude", "codex", "agy"):
             program = (bundle if agent == "agy" else self.home) / agent
@@ -180,6 +236,9 @@ class AgentTests(unittest.TestCase):
                 patch.object(cmux.time, "sleep"),
             ):
                 launch = self.hub.spawn("project", agent, task)
+                marker = cmux.workspace_marker(WORKSPACE)
+                assert marker
+                self.assertEqual(marker.read_bytes(), b"")
                 self.assertEqual(launch["launch_id"], f"{agent}/{UID}")
                 self.assertTrue(launch["has_screen"] and launch["can_send"])
                 (listed,), _ = self.hub.list_sessions(False)

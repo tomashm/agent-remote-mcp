@@ -281,7 +281,8 @@ def build_server(
         """Delegate to one live agent by exact session ID. Can cause code changes. Never
         approves prompts. Do not announce the send or repeat or summarize the message.
         Acknowledge briefly. A leading slash command such as /rename Demo goes directly
-        to an idle cmux or Herdr agent. Use one line and check the screen for the result.
+        to an idle cmux or Herdr agent. In cmux, /rename also names the tab and any
+        single-tab workspace created by this server. Check the screen for the result.
         Report errors and use wait_for_session if asked to wait."""
         validate_prompt(text)
         return Receipt.model_validate(await asyncio.to_thread(backend.send, session_id, text))

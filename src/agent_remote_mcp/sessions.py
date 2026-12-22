@@ -276,11 +276,14 @@ class Sessions:
             or session.state != "idle"
         ):
             raise ValueError("Slash commands require an idle, interactive cmux or Herdr session.")
+        delivery = "slash command submitted"
         if terminal.adapter == "cmux":
-            cmux.slash_command(session, text)
+            warning = cmux.slash_command(session, text)
+            if warning:
+                delivery += ". " + warning
         else:
             herdr.slash_command(session, text)
-        return {"session_id": session.id, "delivery": "slash command submitted"}
+        return {"session_id": session.id, "delivery": delivery}
 
     def interrupt(self, session_id: str) -> dict:
         if self.direct.owns(session_id):

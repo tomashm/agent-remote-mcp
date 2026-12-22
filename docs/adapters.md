@@ -45,6 +45,8 @@ You can run `--adapter cmux` from a regular terminal or a launchd job. The serve
 
 cmux uses `agent-msg` when available and falls back to `cmux agent message` when the helper is absent. Delivery depends on the receiving agent's hooks. See [optional hook setup](hooks.md).
 
+Sending [`/rename Demo`](tools.md#slash-commands) through MCP also renames the cmux tab. The server renames the workspace only if it created that workspace and the target is its only tab. It remembers workspace IDs in `~/.cache/agent-remote-mcp/cmux-workspaces/` across restarts.
+
 Outside cmux, the first message to a cmux session opens an unfocused workspace named `Agent Remote MCP Inbox` for replies. The server saves only its workspace and surface IDs in `~/.cache/agent-remote-mcp/cmux-inbox` with permissions `600`. Reading or waiting never opens a workspace.
 
 ## Herdr

@@ -10,6 +10,7 @@ import stat
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,11 @@ from .local import cmux, cmux_path, rpc, run
 
 class InboxUnavailable(ValueError):
     """The server cannot track a direct reply. Session reads may still work."""
+
+
+def workspace_marker(workspace_id: object) -> Path | None:
+    uid = uuid(workspace_id)
+    return Path.home() / ".cache/agent-remote-mcp/cmux-workspaces" / uid if uid else None
 
 
 def spawn(root: Path, agent: Agent, task: str, extra_args: tuple[str, ...]) -> Live | None:
@@ -68,6 +74,12 @@ def spawn(root: Path, agent: Agent, task: str, extra_args: tuple[str, ...]) -> L
             )
     if row.agent != agent or row.cwd != root:
         raise ValueError("Unexpected agent or project. Check cmux before retrying.")
+    marker = workspace_marker(workspace.get("workspace_id"))
+    if marker:
+        # Without a local record, only the tab will follow future renames.
+        with suppress(OSError):
+            marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            marker.touch(mode=0o600, exist_ok=False)
     return row
 
 
@@ -138,16 +150,19 @@ def state(row: dict[str, Any]) -> State:
     return "unknown"
 
 
+def workspaces() -> list[dict]:
+    tree = cmux("tree", "--all", "--json", "--id-format", "uuids")
+    return [ws for window in tree["windows"] for ws in window["workspaces"]]
+
+
 def active_rows() -> list[dict]:
     rows = cmux("sessions", "list", "--json", "--all")["sessions"]
     rows.sort(
         key=lambda s: (bool(s.get("active_for_surface")), s.get("started_at") or ""), reverse=True
     )
-    tree = cmux("tree", "--all", "--json", "--id-format", "uuids")
     tabs = {
         tab["id"]: (ws, tab)
-        for window in tree["windows"]
-        for ws in window["workspaces"]
+        for ws in workspaces()
         for pane in ws["panes"]
         for tab in pane["surfaces"]
         if tab["type"] == "terminal"
@@ -241,20 +256,42 @@ def agy_prompt_empty(viewport: str) -> bool:
     )
 
 
+def prompt_empty(session: Live, info: dict, viewport: str | None = None) -> bool:
+    if session.agent == "agy" and info.get("state") == "unknown":
+        if viewport is None:
+            viewport = run("cmux", "read-screen", "--surface", target(session))
+        return agy_prompt_empty(viewport)
+    return info.get("state") == "empty"
+
+
 def screen(session: Live) -> str:
     info = input_state(session)
     if not info.get("agent"):
         raise ValueError("cmux could not confirm this agent's screen.")
     viewport = run("cmux", "read-screen", "--surface", target(session))
-    empty = info.get("state") == "empty"
-    if session.agent == "agy" and info.get("state") == "unknown":
-        empty = agy_prompt_empty(viewport)
+    empty = prompt_empty(session, info, viewport)
     if not empty and not info.get("waiting_on_human") and info.get("lifecycle") != "needsInput":
         raise ValueError("There may be a draft in this terminal. Read replies without the screen.")
     return "\n".join(viewport.splitlines()[-24:])[-4000:]
 
 
-def slash_command(session: Live, text: str) -> None:
+def sync_name(surface: str, workspace: str, title: str) -> None:
+    marker = workspace_marker(workspace)
+    if marker is None:
+        raise ValueError("Missing cmux workspace ID.")
+    rpc("surface.action", action="rename", workspace_id=workspace, surface_id=surface, title=title)
+    if not marker.is_file():
+        return
+    # Count all tabs, including browsers and terminals without a registered agent.
+    for ws in workspaces():
+        if ws["id"] == workspace:
+            tabs = [tab["id"] for pane in ws["panes"] for tab in pane["surfaces"]]
+            if tabs == [surface]:
+                rpc("workspace.rename", workspace_id=workspace, title=title)
+            return
+
+
+def slash_command(session: Live, text: str) -> str | None:
     surface = target(session)
 
     def check_target(expected_pid: int | None) -> tuple[int, dict]:
@@ -278,10 +315,7 @@ def slash_command(session: Live, text: str) -> None:
         return current.pid, info
 
     pid, info = check_target(session.pid)
-    empty = info.get("state") == "empty"
-    if session.agent == "agy" and info.get("state") == "unknown":
-        empty = agy_prompt_empty(run("cmux", "read-screen", "--surface", surface))
-    if not empty or info.get("blocks_typing"):
+    if info.get("blocks_typing") or not prompt_empty(session, info):
         raise ValueError("Slash commands require an empty prompt.")
 
     # Paste keeps backslash escapes literal. Only press Enter on our own draft.
@@ -294,6 +328,21 @@ def slash_command(session: Live, text: str) -> None:
     if draft != text or not (known_draft or untracked):
         raise ValueError("Command pasted but Enter withheld. Check the terminal before retrying.")
     run("cmux", "send-key", "--surface", surface, "enter")
+    if text.startswith("/rename "):
+        # Enter has already been sent. A title update must never replay the command.
+        try:
+            time.sleep(0.25)
+            _, after = check_target(pid)
+            if (
+                after["workspace_id"] != info["workspace_id"]
+                or after.get("blocks_typing")
+                or not prompt_empty(session, after)
+            ):
+                raise ValueError("The terminal changed.")
+            sync_name(surface, after["workspace_id"], text.removeprefix("/rename ").strip())
+        except (ValueError, OSError, KeyError, TypeError):
+            return "Check the session before retrying. Could not confirm cmux titles."
+    return None
 
 
 def message(session: Live, text: str) -> dict:
@@ -415,10 +464,7 @@ def interrupt(session: Live) -> dict:
         or info.get("blocks_typing")
     ):
         raise ValueError("Interrupt requires a working agent with no pending approval.")
-    empty = info.get("state") == "empty"
-    if session.agent == "agy" and info.get("state") == "unknown":
-        empty = agy_prompt_empty(run("cmux", "read-screen", "--surface", target(session)))
-    if not empty:
+    if not prompt_empty(session, info):
         raise ValueError("Interrupt requires an empty prompt.")
     run("cmux", "send-key", "--surface", target(session), "escape")
     return {"session_id": session.id, "interrupt_requested": True}

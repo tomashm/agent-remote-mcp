@@ -175,7 +175,96 @@ class ExistingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 hub.read(self.native.id, 1, True, None)
 
-    def test_herdr_rejects_busy_blocked_unready_or_own_terminal(self):
+    def test_herdr_launch_follows_first_prompt_to_the_registered_session(self):
+        hub = Sessions(self.roots, "herdr")
+        hub.direct.spawn_args = {"codex": ("--model", "example")}
+        pane = self.herdr
+        task = "--help\n$(ignored)"
+        started = {**pane, "agent": "codex", "name": "codex-abc"}
+        running = {
+            **started,
+            "agent_status": "working",
+            "agent_session": {"agent": "codex", "kind": "id", "value": self.uid},
+        }
+        with (
+            patch.object(herdr, "token_hex", return_value="abc"),
+            patch.object(herdr.time, "sleep"),
+            patch.object(herdr, "command") as invoke,
+            patch.object(herdr, "run", return_value="progress") as screen,
+        ):
+            invoke.side_effect = [
+                {"workspaces": []},
+                {"root_pane": pane},
+                {"agent": started},
+                {"agent": started},
+                {"agent": running},
+                {"agents": [running]},
+            ]
+            launch = hub.spawn("sample", "codex", task)
+            calls = [c.args for c in invoke.call_args_list]
+            self.assertIn("--no-focus", calls[1])
+            self.assertIn(str(self.root), calls[1])
+            self.assertEqual(
+                calls[2][:7], ("agent", "start", "codex-abc", "--kind", "codex", "--pane", "w2:p1")
+            )
+            self.assertEqual(calls[2][-3:], ("--", "--model", "example"))
+            self.assertEqual(calls[3], ("agent", "prompt", "codex-abc", " " + task))
+            self.assertEqual(calls[4], ("agent", "get", "codex-abc"))
+            sid = launch["launch_id"]
+            self.assertEqual(sid, f"codex/{self.uid}")
+            self.assertTrue(launch["has_screen"] and launch["can_send"])
+            self.assertEqual(launch["state"], "working")
+            invoke.side_effect = None
+            invoke.return_value = {"agents": [running]}
+            (listed,), _ = hub.list_sessions(False)
+            self.assertEqual(listed["id"], sid)
+            self.assertEqual(hub.read(sid, 2, True, None)["screen"], "progress")
+            self.assertTrue(all("visible" in c.args for c in screen.call_args_list))
+            hub.send(sid, "continue")
+            invoke.assert_called_with("agent", "prompt", "w2:p1", "continue")
+            self.assertFalse(hub.direct.jobs)
+
+    def test_herdr_only_falls_back_before_workspace_creation(self):
+        hub = Sessions(self.roots, "herdr")
+        with (
+            patch.object(herdr, "command") as invoke,
+            patch.object(hub.direct, "spawn") as direct,
+            patch.object(herdr, "token_hex", return_value="abc"),
+        ):
+            invoke.side_effect = ValueError("offline")
+            hub.spawn("sample", "claude", "test")
+            direct.assert_called_once_with(self.root, "claude", "test")
+            direct.reset_mock()
+            started = {**self.herdr, "name": "claude-abc"}
+            for change in [
+                {"agent_status": "blocked"},
+                {"interactive_ready": False},
+                {"terminal_id": "term_other"},
+                {"cwd": str(self.home)},
+                {"agent": "codex"},
+                {"name": "other"},
+                {"pane_id": "w3:p1"},
+            ]:
+                invoke.reset_mock()
+                invoke.side_effect = [
+                    {"workspaces": []},
+                    {"root_pane": self.herdr},
+                    {"agent": started | change},
+                ]
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "retrying"):
+                    hub.spawn("sample", "claude", "test")
+                self.assertEqual(invoke.call_count, 3)
+            invoke.side_effect = [
+                {"workspaces": []},
+                {"root_pane": self.herdr},
+                {"agent": started},
+                ValueError("lost receipt"),
+            ]
+            with self.assertRaisesRegex(ValueError, "retrying"):
+                hub.spawn("sample", "claude", "test")
+            direct.assert_not_called()
+
+    def test_herdr_rejects_blocked_unready_or_own_terminal(self):
         for status in ["working", "blocked", "unknown", "done", "idle"]:
             row = {
                 **self.herdr,
@@ -186,7 +275,7 @@ class ExistingTests(unittest.TestCase):
             with patch("agent_remote_mcp.herdr.command", return_value={"agents": [row]}) as call:
                 (session,) = herdr.discover()
                 self.assertEqual(session.agent, "agy")
-                self.assertEqual(session.can_send, status in ("done", "idle"))
+                self.assertEqual(session.can_send, status in ("working", "done", "idle"))
                 if status == "working":
                     herdr.interrupt(session)
                     call.assert_called_with("agent", "send-keys", "w2:p1", "esc")

@@ -191,7 +191,12 @@ def build_server(
                 while True:
                     if current.state != initial.state:
                         changed.append("state")
-                    if current.replies and current.replies != initial.replies:
+                    # A live terminal redraw (for example a spinner) is not a reply.
+                    if (
+                        current.replies
+                        and current.replies != initial.replies
+                        and (current.state != "working" or current.replies[-1].source != "terminal")
+                    ):
                         changed.append("replies")
                     if current.direct_replies:
                         changed.append("direct_replies")
@@ -283,7 +288,7 @@ def build_server(
         agent: Agent,
         task: Annotated[str, Field(min_length=1, max_length=8000)],
     ) -> Launch:
-        """Start an agent in the selected checkout. With cmux, opens an interactive
+        """Start an agent in the selected checkout. With cmux or Herdr, opens an interactive
         workspace. Otherwise runs a background turn. Can incur usage and change files.
         Use launch_id to check, continue or interrupt. Check list_sessions before retrying."""
         validate_prompt(task)

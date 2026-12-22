@@ -1,11 +1,13 @@
-"""Use Herdr's agent API for existing terminals. Never type into a shell."""
+"""Use Herdr's agent API for interactive terminals. Never type into a shell."""
 
 import json
 import os
 import re
+import time
 from pathlib import Path
+from secrets import token_hex
 
-from .backend import AGENTS, Live, State, Terminal, uuid
+from .backend import AGENTS, Agent, Live, State, Terminal, uuid
 from .local import run
 
 STATES: dict[str, State] = {
@@ -21,6 +23,83 @@ def command(*args: str) -> dict:
     if not isinstance(response, dict) or not isinstance(response.get("result"), dict):
         raise TypeError("Unexpected response from Herdr. Check the terminal before retrying.")
     return response["result"]
+
+
+def conversation_id(row: dict) -> str | None:
+    ref = row.get("agent_session")
+    if isinstance(ref, dict) and ref.get("kind") == "id":
+        if AGENTS.get(ref.get("agent")) != AGENTS.get(row.get("agent")):
+            return None
+        return uuid(ref.get("value"))
+    return uuid(row.get("agent_session_id"))
+
+
+def submit(address: str, text: str) -> dict:
+    # Herdr treats a leading dash as an option even after --.
+    return command("agent", "prompt", address, f" {text}" if text.startswith("-") else text)
+
+
+def spawn(
+    root: Path, agent: Agent, task: str, extra_args: tuple[str, ...]
+) -> tuple[str, str] | None:
+    """Return the new pane and agent name. Only fall back before creating a workspace."""
+    try:
+        if not isinstance(command("workspace", "list").get("workspaces"), list):
+            return None
+    except (OSError, ValueError, TypeError):
+        return None
+
+    name = f"{agent}-{token_hex(5)}"
+    try:
+        pane = command(
+            "workspace", "create", "--cwd", str(root), "--label", root.name, "--no-focus"
+        )["root_pane"]
+        target_id = pane["pane_id"]
+        if (
+            not target_id
+            or target_id == os.getenv("HERDR_PANE_ID")
+            or Path(pane["cwd"]).resolve() != root
+        ):
+            raise ValueError("Invalid Herdr pane.")
+        started = command(
+            "agent",
+            "start",
+            name,
+            "--kind",
+            agent,
+            "--pane",
+            target_id,
+            "--timeout",
+            "12000",
+            "--",
+            *extra_args,
+        )["agent"]
+        if (
+            started["pane_id"] != target_id
+            or started["terminal_id"] != pane["terminal_id"]
+            or started["name"] != name
+            or AGENTS.get(started["agent"].casefold()) != agent
+            or Path(started.get("foreground_cwd") or started["cwd"]).resolve() != root
+            or started["interactive_ready"] is not True
+            or STATES.get(started["agent_status"]) != "idle"
+        ):
+            raise ValueError("Herdr could not confirm the new agent.")
+
+        # The unique name follows this agent only. A pane can outlive its occupant.
+        row = submit(name, task)["agent"]
+        # Codex may report its conversation ID only after the first prompt.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if row.get("agent_status") in ("working", "done", "blocked") and conversation_id(row):
+                break
+            time.sleep(0.2)
+            row = command("agent", "get", name)["agent"]
+        return target_id, name
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise ValueError(
+            "Launch unconfirmed. Check the new Herdr workspace for local prompts "
+            "and list sessions before retrying."
+        ) from exc
 
 
 def discover() -> list[Live]:
@@ -39,10 +118,10 @@ def discover() -> list[Live]:
             "herdr",
             pane,
             row["workspace_id"],
-            state == "idle" and row.get("interactive_ready") is True,
+            state in ("idle", "working") and row.get("interactive_ready") is True,
             pane == os.environ.get("HERDR_PANE_ID"),
         )
-        uid = uuid(row.get("agent_session_id")) or terminal_id
+        uid = conversation_id(row) or terminal_id
         pid = None
         if uid == terminal_id:
             # Herdr can omit the conversation ID. Match a native process by exact PID only.
@@ -77,7 +156,8 @@ def target(session: Live) -> str:
 
 
 def screen(session: Live, lines: int = 24, visible: bool = True) -> str:
-    source = "visible" if visible else "recent-unwrapped"
+    # Herdr can scroll alternate-screen history only while the agent is idle.
+    source = "visible" if visible or session.state != "idle" else "recent-unwrapped"
     return run(
         "herdr", "agent", "read", target(session), "--source", source, "--lines", str(lines)
     )[-4000:]
@@ -85,10 +165,9 @@ def screen(session: Live, lines: int = 24, visible: bool = True) -> str:
 
 def message(session: Live, text: str) -> dict:
     pane = target(session)
-    if not session.can_send or session.state != "idle":
-        raise ValueError("Herdr must report an idle agent ready for a prompt.")
-    # Herdr treats a leading dash as an option even after --.
-    command("agent", "prompt", pane, f" {text}" if text.startswith("-") else text)
+    if not session.can_send or session.state not in ("idle", "working"):
+        raise ValueError("Herdr must report an agent ready for a prompt.")
+    submit(pane, text)
     return {"session_id": session.id, "delivery": "submitted"}
 
 

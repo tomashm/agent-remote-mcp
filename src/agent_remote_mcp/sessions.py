@@ -145,12 +145,28 @@ class Sessions:
 
     def spawn(self, project: str, agent: Agent, task: str) -> dict:
         root = get_project(self.roots, project)
+        if self.direct.closed:
+            raise ValueError("The server is shutting down.")
+        flags = self.direct.spawn_args.get(agent, ())
         if self.adapter == "cmux":
-            if self.direct.closed:
-                raise ValueError("The server is shutting down.")
-            session = cmux.spawn(root, agent, task, self.direct.spawn_args.get(agent, ()))
+            session = cmux.spawn(root, agent, task, flags)
             if session is not None:
                 return {**describe(session, root), "launch_id": session.id}
+        elif self.adapter == "herdr":
+            address = herdr.spawn(root, agent, task, flags)
+            if address is not None:
+                # Resolve through normal discovery so a foreground PID and a native
+                # conversation map to the same ID that list_sessions will return.
+                live, _ = self.external()
+                for session, owner in live.values():
+                    if (
+                        session.terminal
+                        and (session.terminal.target, session.title) == address
+                        and session.agent == agent
+                        and owner == root
+                    ):
+                        return {**describe(session, root), "launch_id": session.id}
+                raise ValueError("Agent not confirmed. Check Herdr before retrying.")
         return self.direct.spawn(root, agent, task)
 
     def external(self) -> tuple[dict[str, tuple[Live, Path]], list[str]]:

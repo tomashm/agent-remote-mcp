@@ -130,6 +130,19 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(result["can_send"] or result["can_interrupt"])
                 self.assertIsNone(result["screen"])
 
+    async def test_busy_terminal_redraws_do_not_finish_a_wait(self):
+        frames = [
+            self.snapshot | {"state": state, "replies": [{"source": "terminal", "text": text}]}
+            for state, text in [("working", "1s"), ("working", "2s"), ("idle", "done")]
+        ]
+        with (
+            patch.object(self.backend, "read", side_effect=frames),
+            patch("agent_remote_mcp.server.asyncio.sleep"),
+        ):
+            result = await self.wait()
+        self.assertEqual(result["state"], "idle")
+        self.assertEqual(result["changed"], ["state", "replies"])
+
     async def test_direct_reply_arriving_before_or_during_wait(self):
         answered = self.snapshot | {"direct_replies": [{"text": "done"}], "delivery": "read"}
         for earlier in (

@@ -77,7 +77,7 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.key, page.text + url)
         self.assertIn("frame-ancestors 'none'", page.headers["content-security-policy"])
         self.assertIn("img-src 'self'", page.headers["content-security-policy"])
-        self.assertIn('<img src="/icon.svg"', page.text)
+        self.assertIn('<img src="/icon-512.png"', page.text)
         self.assertIn('href="/favicon.ico"', page.text)
         self.assertIn('rel="apple-touch-icon" href="/apple-touch-icon.png"', page.text)
         return parse_qs(urlsplit(url).query)["request"][0]
@@ -138,6 +138,29 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
         for path in ("/icon-128.png", "/icon.svg/extra", "/icons/icon.svg", "/faviconXico"):
             self.assertEqual((await self.http.get(path)).status_code, 404)
         self.assertEqual((await self.http.get("/mcp")).status_code, 401)
+
+    async def test_login_offers_the_public_icon_outside_the_consent_form(self):
+        client = await self.register()
+        handle = await self.consent(client)
+        page = await self.http.get(
+            "/login", params={"request": handle}, headers={"X-Forwarded-Host": "wrong.example"}
+        )
+        form, controls = page.text.split("</form>")
+        self.assertNotIn("copy-icon", form)
+        self.assertNotIn(handle, controls)
+        self.assertNotIn("wrong.example", page.text)
+        self.assertIn(f'readonly value="{ORIGIN}/icon-512.png"', controls)
+        self.assertIn('href="/icon-512.png" download="agent-remote-mcp.png"', controls)
+        self.assertIn('<button type="button" id="copy-icon"', controls)
+        script = controls.split("<script>")[1].split("</script>")[0]
+        self.assertIn("navigator.clipboard.writeText(url.value)", script)
+        self.assertIn("url.select()", script)
+        digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+        policy = page.headers["content-security-policy"].split("; ")
+        self.assertIn(f"script-src 'sha256-{digest}'", policy)
+        self.assertEqual(sum(rule.startswith("script-src") for rule in policy), 1)
+        self.assertEqual(page.headers["cache-control"], "no-store")
+        self.assertEqual((await self.http.get("/icon-512.png")).status_code, 200)
 
     async def test_cross_origin_image_loading_is_limited_to_public_icons(self):
         headers = {"Origin": "https://chatgpt.com"}

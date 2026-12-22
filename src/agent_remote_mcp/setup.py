@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
+from .branding import public_urls
 from .http import validate_hostname
 from .sharing import CLOUDFLARED_CONFIG, NamedTunnel, cloudflare_env, private_file, tunnel_id
 
@@ -155,6 +156,6 @@ def setup(hostname: str | None, origin_cert: Path | None, repair: bool) -> None:
                 os.replace(temp.name, folder / "hostname")
     finally:
         os.close(fd)
-    print(
-        f"Saved https://{hostname}/mcp\nStart it from your project with agent-remote serve --online"
-    )
+    print("Saved Cloudflare settings.")
+    print(public_urls(hostname))
+    print("Start it from your project with agent-remote serve --online")

@@ -32,6 +32,10 @@ Enter a hostname such as `mcp.example.com` and authorize its domain in the brows
 
 Ctrl-C stops both processes. Next time, run only `agent-remote serve --online`. The URL stays the same. Add `--allow-control` and approve with the control key if you want to send messages, interrupt sessions or start agents.
 
+### ChatGPT
+
+When adding a [custom MCP server in ChatGPT](https://chatgpt.com/plugins), paste the two URLs printed by `setup` and `serve --online` into the matching fields. For example, use `https://mcp.example.com/mcp` for **Server URL** and `https://mcp.example.com/icon-512.png` for **Icon**. Use your own hostname. You can also copy the icon URL or download the PNG from the OAuth approval page.
+
 ## Choose a connection
 
 | Client | Command |

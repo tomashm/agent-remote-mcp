@@ -1,6 +1,7 @@
 """MCP SDK OAuth handlers and a one-time owner consent form."""
 
 import base64
+import hashlib
 import json
 import re
 import secrets
@@ -30,12 +31,31 @@ from starlette.routing import Route, Router
 from starlette.types import ASGIApp, Message
 
 from . import SERVER_NAME
-from .branding import icon_routes
+from .branding import ICON_PATH, icon_routes
 from .http import Access, read_key
 from .oauth import METHODS, Provider, callback
 
 COOKIE = "__Host-agent-remote"
 DISCOVERY = "/.well-known/oauth-protected-resource"
+COPY_SCRIPT = """const copy = document.getElementById("copy-icon");
+copy.hidden = false;
+copy.addEventListener("click", async () => {
+  const url = document.getElementById("icon-url");
+  const status = document.getElementById("copy-status");
+  try {
+    await navigator.clipboard.writeText(url.value);
+    status.textContent = "Icon URL copied.";
+  } catch {
+    url.focus();
+    url.select();
+    status.textContent = "Copy the selected URL manually.";
+  }
+});"""
+SCRIPT_HASH = base64.b64encode(hashlib.sha256(COPY_SCRIPT.encode()).digest()).decode("ascii")
+LOGIN_CSP = (
+    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
+    f"script-src 'sha256-{SCRIPT_HASH}'; frame-ancestors 'none'; base-uri 'none'"
+)
 
 
 def error() -> JSONResponse:
@@ -93,12 +113,15 @@ async def login(request: Request, provider: Provider) -> Response:
 <link rel="icon" type="image/svg+xml" href="/icon.svg" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
 <style>
-:root{{color-scheme:light dark;font:17px/1.5 system-ui}}main{{max-width:27rem;margin:9vh auto;padding:1.3rem}}
-h1{{font-size:1.6rem}}small{{overflow-wrap:anywhere}}input,button{{font:inherit;padding:.7rem;border:1px solid #8888;border-radius:.55rem}}
+:root{{color-scheme:light dark;font:17px/1.5 system-ui}}main{{max-width:27rem;margin:4vh auto;padding:1rem}}
+h1{{font-size:1.6rem}}small{{overflow-wrap:anywhere}}input,button,a{{font:inherit;padding:.7rem;border:1px solid #8888;border-radius:.55rem}}
 input{{box-sizing:border-box;width:100%;margin:.4rem 0 1.1rem}}button{{cursor:pointer}}
 button[value=approve]{{background:#14634f;color:white;margin-right:.4rem}}
+section{{border-top:1px solid #8886;margin-top:1.6rem;font-size:.92rem}}
+section div{{display:flex;flex-wrap:wrap;gap:.5rem}}a{{color:inherit;text-decoration:none}}
+section p{{margin-bottom:.3rem}}#icon-url{{margin-bottom:.6rem}}#copy-status{{display:block;margin-top:.35rem}}
 </style>
-<main><strong style="display:flex;align-items:center;gap:.65rem"><img src="/icon.svg" alt="" width="40" height="40">{SERVER_NAME}</strong>
+<main><strong style="display:flex;align-items:center;gap:.65rem"><img src="{ICON_PATH}" alt="" width="40" height="40">{SERVER_NAME}</strong>
 <h1>Connect {callback(uri)}?</h1>
 <p>{rights} across all projects configured on this server.</p>
 <p><small>Return to {escape(uri)}<br>Client ID {escape(row["client"])}</small></p>
@@ -108,7 +131,17 @@ button[value=approve]{{background:#14634f;color:white;margin-right:.4rem}}
 <label>Server {key_name} key<input name="key" type="password" autocomplete="off" required></label>
 <button name="decision" value="approve">Allow access</button>
 <button name="decision" value="deny" formnovalidate>Cancel</button>
-</form></main></html>""")
+</form>
+<section aria-label="ChatGPT icon">
+<p>Paste this URL into the <strong>Icon</strong> field when adding the connector in ChatGPT.</p>
+<input id="icon-url" aria-label="ChatGPT icon URL" readonly value="{escape(provider.origin)}{ICON_PATH}">
+<div>
+<button type="button" id="copy-icon" hidden>Copy icon URL</button>
+<a href="{ICON_PATH}" download="agent-remote-mcp.png" rel="noreferrer">Download PNG</a>
+</div>
+<small id="copy-status" role="status"></small>
+</section></main>
+<script>{COPY_SCRIPT}</script></html>""")
 
 
 def endpoints(provider: Provider) -> ASGIApp:

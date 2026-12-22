@@ -14,6 +14,7 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import SERVER_NAME
+from .branding import ICON_PATH, icon_response
 
 ORIGINS = ["https://claude.ai", "https://chatgpt.com"]
 CHALLENGE = f'Bearer realm="{SERVER_NAME}"'
@@ -82,10 +83,13 @@ def oauth_challenge(hostname: str, access: Access) -> str:
     return f'{CHALLENGE}, resource_metadata="https://{hostname}/.well-known/oauth-protected-resource/mcp", scope="{scope}"'
 
 
-def authenticated(app: ASGIApp, access: Access, oauth_hostname: str | None = None) -> ASGIApp:
+def authenticated(
+    app: ASGIApp, access: Access, oauth_hostname: str | None = None, *, quick_tunnel: bool = False
+) -> ASGIApp:
     path = access.path
     load_key(access)
     oauth = routes = None
+    quick_icon = icon_response(ICON_PATH) if quick_tunnel else None
     challenge = CHALLENGE
     if oauth_hostname is not None:
         from .oauth import Provider
@@ -107,17 +111,19 @@ def authenticated(app: ASGIApp, access: Access, oauth_hostname: str | None = Non
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 headers["cache-control"] = "no-store"
-                if scope["path"] == "/login":
-                    headers["content-security-policy"] = (
-                        "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
-                        "frame-ancestors 'none'; base-uri 'none'"
-                    )
+                if routes and scope["path"] == "/login":
+                    from .oauth_routes import LOGIN_CSP
+
+                    headers["content-security-policy"] = LOGIN_CSP
                     headers["referrer-policy"] = "same-origin"
                     headers["x-content-type-options"] = "nosniff"
             await send(message)
 
         if routes and scope["path"] != "/mcp":
             await routes(scope, receive, private)
+            return
+        if quick_icon and scope["path"] == ICON_PATH and scope["method"] in ("GET", "HEAD"):
+            await quick_icon(scope, receive, private)
             return
         headers = Headers(scope=scope)
         origins = headers.getlist("origin")

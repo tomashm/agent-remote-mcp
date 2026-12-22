@@ -307,6 +307,7 @@ class SharingTests(unittest.TestCase):
     def test_setup_once_and_serve_twice_with_the_same_oauth_url(self):
         output = self.configure(answer="MCP.Example.com\n")
         self.assertIn("https://mcp.example.com/mcp", output)
+        self.assertIn("ChatGPT icon URL https://mcp.example.com/icon-512.png", output)
         self.assertIn("agent-remote serve --online", output)
         folder = self.home / ".config/agent-remote-mcp/cloudflare"
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
@@ -341,6 +342,9 @@ class SharingTests(unittest.TestCase):
             output = self.stop(proc)
             self.assertEqual(proc.returncode, 0, output)
             self.assertIn("https://mcp.example.com/mcp", output)
+            self.assertEqual(
+                output.count("ChatGPT icon URL https://mcp.example.com/icon-512.png"), 1
+            )
             self.assertNotIn("trycloudflare", output)
             self.assertNotIn("test-secret", output)
             self.assertFalse(Path(args[2]).exists())
@@ -579,10 +583,19 @@ class SharingTests(unittest.TestCase):
         self.assertEqual(args[0:2], ["tunnel", "--config"])
         self.assertTrue(Path(args[2]).is_file())
         self.assertEqual(args[3:], ["--url", "http://" + host, "--http-host-header", host])
+        with httpx.Client(base_url=f"http://{host}", trust_env=False) as client:
+            self.assertEqual(client.get("/icon-512.png").headers["content-type"], "image/png")
+            self.assertEqual(client.head("/icon-512.png").status_code, 200)
+            for path in ["/mcp", "/icon-512.png/extra", "/icon.svg", "/login"]:
+                self.assertEqual(client.get(path).status_code, 401)
+            self.assertEqual(client.post("/icon-512.png").status_code, 401)
         process.send_signal(signal.SIGINT)
         output = process.communicate(timeout=7)[0]
         self.assertEqual(process.returncode, 0, output)
         self.assertIn("https://example-test.trycloudflare.com/mcp", output)
+        self.assertIn(
+            "ChatGPT icon URL https://example-test.trycloudflare.com/icon-512.png", output
+        )
         self.assertNotIn("claude.ai", output)
         self.assertNotIn("private tunnel log", output)
         self.assertIn("agent-remote key --read-only", output)
@@ -652,11 +665,12 @@ class SharingTests(unittest.TestCase):
         )
         output = self.stop(tunnel)
         self.assertIn("https://mcp.example.com/mcp", output)
+        self.assertNotIn("icon-512.png", output)
         self.assertNotIn("secret-value", output + str(args) + str(config))
         self.assertFalse(Path(args[2]).exists())
 
     def test_oauth_tunnel_uses_only_its_issuer_and_exact_paths(self):
-        self.local_server("--oauth-hostname", "mcp.example.com")
+        server = self.local_server("--oauth-hostname", "mcp.example.com")
         self.token.write_text(json.dumps({"TunnelID": "86904e90-e882-4267-8a14-614cb24779a7"}))
         flags = ("--tunnel-credentials", str(self.token), "--hostname")
         wrong = self.cli("share", *flags, "wrong.example.com")
@@ -733,6 +747,12 @@ class SharingTests(unittest.TestCase):
         ]:
             self.assertNotRegex(path, pattern)
         self.assertEqual(config["ingress"][1], {"service": "http_status:404"})
+        for process in (tunnel, server):
+            output = self.stop(process)
+            self.assertIn(
+                "Public MCP URL https://mcp.example.com/mcp\nChatGPT icon URL https://mcp.example.com/icon-512.png",
+                output,
+            )
 
     def test_local_tunnel_never_falls_back_to_quick_tunnel(self):
         self.local_server("--read-only")

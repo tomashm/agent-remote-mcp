@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 from . import SERVER_NAME
-from .branding import ICON_PATHS
+from .branding import ICON_PATHS, public_urls
 from .http import ACCESS_HEADER, CHALLENGE, Access, oauth_challenge, validate_hostname
 from .local import run
 
@@ -222,15 +222,27 @@ async def share_named(
 
 
 async def relay_status(
-    output: asyncio.StreamReader, named: bool, access: Access, host: str | None = None
+    output: asyncio.StreamReader,
+    named: bool,
+    access: Access,
+    host: str | None = None,
+    *,
+    with_icon: bool = False,
 ) -> None:
     """Show the connector address without forwarding potentially private tunnel logs."""
+
+    def announce(hostname: str) -> None:
+        print(
+            public_urls(hostname) if with_icon else f"Public MCP URL https://{hostname}/mcp",
+            flush=True,
+        )
+
     if host:
-        print(f"Public MCP URL https://{host}/mcp", flush=True)
+        announce(host)
     async for line in output:
         if not named and host is None and (match := QUICK_URL.search(line)):
             host = match[1].decode()
-            print(f"Public MCP URL https://{host}/mcp", flush=True)
+            announce(host)
             print("Waiting for Cloudflare and public DNS. This can take a few minutes.", flush=True)
         if b"Registered tunnel connection" in line:
             if named and not host:
@@ -281,7 +293,7 @@ async def run_tunnel(
     metrics: int | None = None,
     hostname: str | None = None,
 ) -> None:
-    await asyncio.to_thread(check_local, port, access)
+    issuer = await asyncio.to_thread(check_local, port, access)
     try:
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -296,7 +308,15 @@ async def run_tunnel(
         raise ValueError("Install cloudflared to use Cloudflare Tunnel.") from None
 
     assert process.stdout is not None
-    logs = asyncio.create_task(relay_status(process.stdout, named, access, hostname))
+    logs = asyncio.create_task(
+        relay_status(
+            process.stdout,
+            named,
+            access,
+            hostname,
+            with_icon=bool(issuer) or (not named and not watch_origin),
+        )
+    )
     try:
         print(
             "Starting a public Cloudflare Tunnel. Stop sharing with Ctrl-C.",

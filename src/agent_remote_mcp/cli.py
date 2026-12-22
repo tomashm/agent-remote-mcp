@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import SERVER_NAME, hooks
 from .backend import Adapter
+from .branding import public_urls
 from .http import Access, load_key
 from .local import cmux_path
 from .projects import projects
@@ -258,12 +259,19 @@ def main() -> None:
         if args.command == "stdio":
             server.run(transport="stdio")
             return
-        app = authenticated(server.streamable_http_app(), mode, args.oauth_hostname)
+        app = authenticated(
+            server.streamable_http_app(),
+            mode,
+            args.oauth_hostname,
+            quick_tunnel=args.online and not named and not args.tunnel_token_file,
+        )
         print(
             f"Starting {SERVER_NAME} at http://{address}/mcp",
             file=sys.stderr,
             flush=True,
         )
+        if args.oauth_hostname and not named:
+            print(public_urls(args.oauth_hostname), flush=True)
         print(
             "Native CLI with terminal adapter", args.adapter or "off", file=sys.stderr, flush=True
         )

@@ -124,6 +124,8 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.headers["content-type"], "image/png")
             self.assertEqual(result.content[:8], b"\x89PNG\r\n\x1a\n")
             self.assertEqual(result.content[16:24], size.to_bytes(4, "big") * 2)
+            if size == 512:
+                self.assertLessEqual(len(result.content), 10_000, "ChatGPT icon upload limit")
             self.assertEqual((await self.http.head(path)).status_code, 200)
         ico = await self.http.get("/favicon.ico")
         self.assertEqual(ico.headers["content-type"], "image/x-icon")

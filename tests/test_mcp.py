@@ -39,6 +39,7 @@ READ = {
     "search_code",
 }
 WRITE = {"send_message", "spawn_agent", "interrupt_session"}
+DECISIONS = {"list_decisions", "request_decision", "answer_decision", "wait_for_decision"}
 
 
 class InteractiveTests(unittest.IsolatedAsyncioTestCase):
@@ -513,7 +514,7 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
                 async with stdio_client(params) as streams, ClientSession(*streams) as client:
                     await client.initialize()
                     tools = (await client.list_tools()).tools
-                    self.assertEqual({t.name for t in tools}, READ | WRITE)
+                    self.assertEqual({t.name for t in tools}, READ | WRITE | DECISIONS)
                     if schema is None:
                         schema = tools
                     self.assertEqual(tools, schema)
@@ -678,12 +679,17 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                     info = await client.initialize()
                     self.assertEqual(info.serverInfo.name, "Agent Remote MCP")
                     tools = (await client.list_tools()).tools
-                    self.assertEqual({t.name for t in tools}, READ | WRITE)
+                    self.assertEqual({t.name for t in tools}, READ | WRITE | DECISIONS)
                     for tool in tools:
                         self.assertIsNotNone(tool.outputSchema)
                         assert tool.annotations is not None
-                        self.assertIs(tool.annotations.readOnlyHint, tool.name in READ)
-                        self.assertIs(tool.annotations.destructiveHint, tool.name in WRITE)
+                        self.assertIs(
+                            tool.annotations.readOnlyHint, tool.name in READ | {"list_decisions"}
+                        )
+                        self.assertIs(
+                            tool.annotations.destructiveHint,
+                            tool.name in WRITE | {"answer_decision"},
+                        )
                     projects = await client.call_tool("list_projects", {})
                     self.assertFalse(projects.isError)
                     self.assertIn("sample", str(projects.structuredContent))

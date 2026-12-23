@@ -4,10 +4,11 @@ import json
 import os
 import re
 import time
+from contextlib import suppress
 from pathlib import Path
 from secrets import token_hex
 
-from .backend import AGENTS, Agent, Live, State, Terminal, uuid, visible_prompt
+from .backend import AGENTS, Agent, Live, State, Terminal, choice_visible, uuid, visible_prompt
 from .local import run
 
 STATES: dict[str, State] = {
@@ -163,6 +164,13 @@ def screen(session: Live, lines: int = 24, visible: bool = True) -> str:
     )[-4000:]
 
 
+def waiting(session: Live) -> bool:
+    if session.state in ("idle", "unknown"):
+        with suppress(ValueError):
+            return choice_visible(screen(session))
+    return False
+
+
 def slash_command(session: Live, text: str) -> None:
     pane = target(session)
     view = run("herdr", "agent", "read", pane, "--source", "visible", "--format", "ansi")
@@ -185,7 +193,7 @@ def slash_command(session: Live, text: str) -> None:
 
 def message(session: Live, text: str) -> dict:
     pane = target(session)
-    if not session.can_send or session.state not in ("idle", "working"):
+    if not session.can_send or session.state not in ("idle", "working") or waiting(session):
         raise ValueError("Herdr must report an agent ready for a prompt.")
     submit(pane, text)
     return {"session_id": session.id, "delivery": "submitted"}

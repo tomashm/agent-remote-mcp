@@ -1,5 +1,6 @@
 """Shared session identity, project boundaries and terminal capabilities."""
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +47,23 @@ def visible_prompt(agent: Agent, viewport: str) -> str | None:
             return value
         below = line
     return None
+
+
+def choice_visible(viewport: str) -> bool:
+    """Require both a selected option and live navigation hints below it."""
+    lines = viewport.rstrip().splitlines()[-24:]
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index].strip()
+        if line.startswith(("›", "❯", ">", "●", "▶", "▸")):
+            footer = " ".join(lines[index + 1 :]).lower()
+            selection = re.search(r"enter (?:to )?(?:confirm|select|submit)", footer)
+            cancel = re.search(r"esc (?:to )?(?:cancel|exit|go back)", footer)
+            numbered = re.match(r"^[›❯>▶▸]\s*\d+[.)]\s", line)
+            return bool(
+                (selection and (cancel or "navigate" in footer or "↑" in footer))
+                or (numbered and (selection or cancel))
+            )
+    return False
 
 
 def uuid(value: object) -> str | None:

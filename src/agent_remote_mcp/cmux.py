@@ -22,6 +22,7 @@ from .backend import (
     Live,
     State,
     Terminal,
+    choice_visible,
     project_root,
     timestamp,
     uuid,
@@ -350,6 +351,23 @@ def confirmed_agent(session: Live, info: dict) -> bool:
     )
 
 
+def waiting(session: Live, info: dict) -> bool:
+    if (
+        info.get("waiting_on_human")
+        or info.get("lifecycle") == "needsInput"
+        or info.get("state") in ("dialog", "menu", "choice", "selection")
+    ):
+        return True
+    if (
+        session.state in ("idle", "unknown")
+        and info.get("lifecycle") != "running"
+        and info.get("state") != "draft"
+    ):
+        with suppress(ValueError):
+            return choice_visible(run("cmux", "read-screen", "--surface", target(session)))
+    return False
+
+
 def capabilities(session: Live, summary: dict) -> None:
     """A registered process can outlive the agent in the foreground."""
     try:
@@ -361,11 +379,7 @@ def capabilities(session: Live, summary: dict) -> None:
         if not session.loaded:
             summary.update(can_send=False, can_interrupt=False)
         return
-    if (
-        info.get("waiting_on_human")
-        or info.get("lifecycle") == "needsInput"
-        or info.get("state") == "dialog"
-    ):
+    if waiting(session, info):
         summary.update(state="needs_input", can_send=False, can_interrupt=False)
     elif not session.loaded and (
         not info.get("agent")
@@ -494,12 +508,7 @@ def message(session: Live, text: str) -> dict:
                 raise ValueError("Cannot identify a unique process for this conversation.")
             address = target(session)
     info = input_state(session)
-    if (
-        not confirmed_agent(session, info)
-        or info.get("waiting_on_human")
-        or info.get("lifecycle") == "needsInput"
-        or info.get("state") == "dialog"
-    ):
+    if not confirmed_agent(session, info) or waiting(session, info):
         raise ValueError("cmux cannot confirm an agent ready for a message.")
     sender = None if os.environ.get("CMUX_SURFACE_ID") else external_inbox(create=True)
     # The helper can type a wake-up prompt. Untracked agents get inbox delivery only.

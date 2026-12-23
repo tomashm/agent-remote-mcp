@@ -307,6 +307,8 @@ def describe(session: Live, root: Path) -> dict:
     row = session.summary(root)
     if session.terminal and session.terminal.adapter == "cmux":
         cmux.capabilities(session, row)
+    elif session.terminal and herdr.waiting(session):
+        row.update(state="needs_input", can_send=False, can_interrupt=False)
     return row
 
 

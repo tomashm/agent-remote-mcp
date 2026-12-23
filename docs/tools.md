@@ -22,6 +22,17 @@ Read-only connections expose eight inspection tools. [Enable control](oauth.md#e
 | `notify_when_done` | Request one [completion alert](notifications.md) by session ID or launch ID. Pass a `message_id` from `send_message` to follow a specific message. |
 | `notify_user` | Send an [immediate alert](notifications.md#immediate-alerts) with a short `message` and optional `title` when you need a decision. |
 
+## Decision inbox
+
+These tools require control access. See the [agent instruction template and local CLI](decisions.md).
+
+| Tool | Purpose |
+| --- | --- |
+| `request_decision` | Ask a question from your exact session, save it and trigger the configured alert. |
+| `list_decisions` | Get outstanding questions and delivery status, oldest first. Set `include_read` for history. |
+| `answer_decision` | Record the user's answer once by decision ID and check for a receipt. |
+| `wait_for_decision` | Retrieve an answer with the requester's private token, then acknowledge it. |
+
 ## Slash commands
 
 To rename a session, call `send_message` with its exact `session_id` and `text` set to `/rename Demo`. Start with the slash and keep the command on one line. Claude Code, Codex and agy each interpret their own commands.

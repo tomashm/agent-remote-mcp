@@ -264,7 +264,7 @@ class SharingTests(unittest.TestCase):
                     )
                     self.assertEqual(result.headers["cache-control"], "no-store")
                     self.assertEqual(
-                        len(result.json()["result"]["tools"]), 8 if access is Access.READ else 11
+                        len(result.json()["result"]["tools"]), 8 if access is Access.READ else 15
                     )
                     return json.loads((self.project / "args").read_text())
                 time.sleep(0.03)
@@ -397,6 +397,129 @@ class SharingTests(unittest.TestCase):
         self.assertIn("notify_user completed", output)
         self.assertNotIn(message, output)
 
+    def test_decision_round_trip_without_terminal_input(self):
+        directory = self.home / ".config/agent-remote-mcp"
+        directory.mkdir(parents=True)
+        config = directory / "notifications.toml"
+        receipt = self.home / "alerts"
+        argv = [
+            sys.executable,
+            "-c",
+            "import sys; open(sys.argv[1],'a').write(sys.stdin.read()+'\\n')",
+            str(receipt),
+        ]
+        config.write_text(
+            '[[notifiers]]\ntype="command"\nallow_manual=true\nargv=' + json.dumps(argv)
+        )
+        config.chmod(0o600)
+        surface = "00000000-0000-4000-8000-000000000002"
+        uid = "00000000-0000-4000-8000-000000000001"
+        script = f"""#!{sys.executable}
+import json,sys
+from pathlib import Path
+surface={surface!r}
+uid={uid!r}
+cwd={str(self.project)!r}
+args=sys.argv[1:3]
+if args==['sessions','list']:
+    result={{'sessions':[dict(agent='codex',cwd=cwd,session_id=uid,surface_id=surface,
+        stored_pid_exists=True,agent_lifecycle='idle')]}}
+elif args==['tree','--all']:
+    tab=dict(id=surface,type='terminal')
+    result=dict(windows=[dict(workspaces=[dict(panes=[dict(surfaces=[tab])])])])
+elif args==['rpc','surface.input_state']:
+    result=dict(surface_id=surface,terminal=True,agent=True,state='draft',blocks_typing=True)
+elif args==['agent','list']:
+    result=dict(result=dict(agents=[dict(agent='codex',agent_status='blocked',cwd=cwd,
+        pane_id=surface,terminal_id='term_demo',workspace_id='work',agent_session_id=uid)]))
+else:
+    Path('unexpected-input').touch()
+    sys.exit(1)
+print(json.dumps(result))
+"""
+        for adapter, variable in (("cmux", "CMUX_SURFACE_ID"), ("herdr", "HERDR_PANE_ID")):
+            with self.subTest(adapter=adapter):
+                stub = self.home / adapter
+                stub.write_text(script)
+                stub.chmod(0o700)
+                server = self.local_server("--allow-control", "--adapter", adapter)
+                key = (directory / Access.CONTROL.path.name).read_text().strip()
+                headers = {"x-api-key": key, "accept": "application/json, text/event-stream"}
+                with httpx.Client(headers=headers, trust_env=False) as client:
+
+                    def call(name, **arguments):
+                        response = client.post(
+                            f"http://127.0.0.1:{self.port}/mcp",
+                            json={
+                                "jsonrpc": "2.0",
+                                "method": "tools/call",
+                                "id": 1,
+                                "params": {"name": name, "arguments": arguments},
+                            },
+                        )
+                        return response.json()["result"]["structuredContent"]
+
+                    process = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-m",
+                            "agent_remote_mcp.cli",
+                            "decide",
+                            "--allow-control",
+                            "--port",
+                            str(self.port),
+                        ],
+                        env={**self.env, variable: surface},
+                        cwd=self.project,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    self.addCleanup(self.stop, process)
+                    assert process.stdin
+                    process.stdin.write(
+                        json.dumps({"question": "Which format?", "options": ["Text", "JSON"]})
+                    )
+                    process.stdin.close()
+                    process.stdin = None
+                    for _ in range(100):
+                        if process.poll() is not None:
+                            self.fail(process.communicate()[1])
+                        rows = call("list_decisions")["decisions"]
+                        if rows and rows[0]["notification"] == "command_completed":
+                            break
+                        time.sleep(0.03)
+                    (decision,) = rows
+                    self.assertEqual(decision["session_id"], "codex/" + uid)
+                    self.assertNotIn("token", decision)
+                    (session,) = call("list_sessions", state="needs_input")["sessions"]
+                    self.assertFalse(session["can_send"] or session["can_interrupt"])
+                    if adapter == "herdr":
+                        self.stop(process)
+                        flags = ("--allow-control", "--resume", decision["id"], "--session-id")
+                        wrong = self.cli("decide", *flags, "codex/other")
+                        output, _ = wrong.communicate(timeout=5)
+                        self.assertNotEqual(wrong.returncode, 0)
+                        self.assertNotIn(key, output)
+                        process = self.cli("decide", *flags, session["id"])
+                    confirmed = call("answer_decision", id=decision["id"], answer="Text")
+                    self.assertIn(confirmed["status"], ("delivered", "read"))
+                    output, err = process.communicate(timeout=5)
+                    self.assertEqual(process.returncode, 0, err)
+                    self.assertEqual(
+                        json.loads(output.splitlines()[-1]),
+                        {"id": decision["id"], "answer": "Text", "needs_local_presence": False},
+                    )
+                    self.assertNotIn(key, output + (err or ""))
+                    self.assertEqual(call("list_decisions")["count"], 0)
+                    self.assertEqual(
+                        call("list_decisions", include_read=True)["decisions"][-1]["status"], "read"
+                    )
+                    self.assertFalse((self.project / "unexpected-input").exists())
+                self.stop(server)
+        self.assertEqual(receipt.read_text().splitlines(), ["Which format?"] * 2)
+
     def test_control_hints_update_over_http_after_restart(self):
         flags = ("--allow-control", "--oauth-hostname", "mcp.example.com")
         server = self.local_server(*flags)
@@ -427,7 +550,7 @@ class SharingTests(unittest.TestCase):
             self.local_server(*flags)
             after = tools()
 
-        for name in ("send_message", "spawn_agent", "interrupt_session"):
+        for name in ("send_message", "spawn_agent", "interrupt_session", "answer_decision"):
             self.assertIs(before[name]["annotations"]["destructiveHint"], True)
             self.assertIs(after[name]["annotations"]["destructiveHint"], False)
             self.assertIs(after[name]["annotations"]["readOnlyHint"], False)

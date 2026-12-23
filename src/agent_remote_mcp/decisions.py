@@ -1,0 +1,221 @@
+"""Durable decisions shared by a user's local agents and authorized control clients."""
+
+import asyncio
+import json
+import os
+import secrets
+import sqlite3
+import stat
+import time
+from collections.abc import Generator
+from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Any
+
+from .backend import timestamp, validate_prompt
+from .notifications import Notifications
+from .projects import get_project
+from .sessions import Sessions
+
+ACK_TIMEOUT = 60
+
+
+@contextmanager
+def database() -> Generator[sqlite3.Connection]:
+    path = Path.home() / ".config/agent-remote-mcp/decisions.sqlite3"
+    path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Decision storage must be a private file owned by you (mode 600).")
+    finally:
+        os.close(fd)
+    with closing(sqlite3.connect(path, timeout=2)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("""CREATE TABLE IF NOT EXISTS decisions(
+            id TEXT PRIMARY KEY, root TEXT NOT NULL, session TEXT NOT NULL, created REAL NOT NULL,
+            request TEXT NOT NULL, token TEXT NOT NULL, notification TEXT NOT NULL,
+            answer TEXT, answered REAL, delivered REAL, acknowledged REAL)""")
+        yield db
+
+
+def describe(row: sqlite3.Row) -> dict[str, Any]:
+    failure = None
+    if row["acknowledged"] is not None:
+        state = "read"
+    elif row["answered"] is None:
+        state = "open"
+    elif time.time() - (row["delivered"] or row["answered"]) >= ACK_TIMEOUT:
+        state = "failed"
+        failure = "No acknowledgement" if row["delivered"] else "No pickup"
+    else:
+        state = "delivered" if row["delivered"] else "queued"
+    return {
+        "id": row["id"],
+        "session_id": row["session"],
+        "project": Path(row["root"]).name,
+        "created_at": timestamp(row["created"]),
+        **json.loads(row["request"]),
+        "notification": row["notification"],
+        "answer": row["answer"],
+        "status": state,
+        "failure": failure,
+        "answered_at": timestamp(row["answered"]) if row["answered"] else None,
+        "delivered_at": timestamp(row["delivered"]) if row["delivered"] else None,
+        "read_at": timestamp(row["acknowledged"]) if row["acknowledged"] else None,
+    }
+
+
+class Decisions:
+    def __init__(self, backend: Sessions, notifications: Notifications | None):
+        self.backend = backend
+        self.notifications = notifications
+
+    def owner(self, sid: str) -> tuple[str, Path]:
+        if self.backend.direct.owns(sid):
+            job = self.backend.direct.read(sid, 1, False, None)
+            return sid, get_project(self.backend.roots, job["project"])
+        # A local CLI can identify its own surface even before it knows the session ID.
+        if sid.startswith(("cmux:", "herdr:")):
+            adapter, target = sid.split(":", 1)
+            live, _ = self.backend.external()
+            matches = [
+                (s.id, root)
+                for s, root in live.values()
+                if s.terminal and (s.terminal.adapter, s.terminal.target) == (adapter, target)
+            ]
+            if len(matches) != 1:
+                raise ValueError("Cannot identify a unique live agent for this terminal.")
+            return matches[0]
+        session, root = self.backend.resolve(sid)
+        return session.id, root
+
+    def request(
+        self,
+        session_id: str,
+        question: str,
+        options: list[str],
+        recommendation: str | None,
+        needs_local_presence: bool,
+        details: str | None,
+    ) -> dict[str, Any]:
+        for text in (question, *options, recommendation, details):
+            if text is not None:
+                validate_prompt(text)
+        if len({option.strip() for option in options}) != len(options):
+            raise ValueError("Choose distinct options.")
+        sid, root = self.owner(session_id)
+        request = json.dumps(
+            {
+                "question": question,
+                "options": options,
+                "recommendation": recommendation,
+                "needs_local_presence": needs_local_presence,
+                "details": details,
+            }
+        )
+        uid = secrets.token_hex(12)
+        token = secrets.token_urlsafe(32)
+        with database() as db:
+            db.execute(
+                """INSERT INTO decisions(id,root,session,created,request,token,notification)
+                   VALUES(?,?,?,?,?,?,'pending')""",
+                (uid, str(root), sid, time.time(), request, token),
+            )
+        # Commit first. A notifier failure must never lose the question.
+        notification = "not_configured"
+        if self.notifications and self.notifications.manual:
+            title = "Needed at the computer" if needs_local_presence else "Decision needed"
+            try:
+                self.notifications.notify_user(question, title)
+                notification = "command_completed"
+            except ValueError:
+                notification = "failed"
+        with database() as db:
+            db.execute("UPDATE decisions SET notification=? WHERE id=?", (notification, uid))
+        return {"id": uid, "session_id": sid, "token": token, "notification": notification}
+
+    def allowed(self, row: sqlite3.Row) -> bool:
+        root = Path(row["root"])
+        return (
+            self.backend.roots.get(root.name) == root and root.is_dir() and root.resolve() == root
+        )
+
+    def find(self, db: sqlite3.Connection, uid: str) -> sqlite3.Row:
+        row = db.execute("SELECT * FROM decisions WHERE id=?", (uid,)).fetchone()
+        if not row or not self.allowed(row):
+            raise ValueError("No matching decision in the selected projects.")
+        return row
+
+    def listing(self, include_read: bool, offset: int, limit: int) -> dict[str, Any]:
+        roots = [str(p) for p in self.backend.roots.values() if p.is_dir() and p.resolve() == p]
+        scope = ",".join("?" for _ in roots)
+        where = f"root IN ({scope}) AND (? OR acknowledged IS NULL)"
+        with database() as db:
+            db.execute("BEGIN")
+            count = db.execute(
+                f"SELECT count(*) FROM decisions WHERE {where}", (*roots, include_read)
+            ).fetchone()[0]
+            rows = db.execute(
+                f"SELECT * FROM decisions WHERE {where} ORDER BY created,rowid LIMIT ? OFFSET ?",
+                (*roots, include_read, limit, offset),
+            )
+            return {"decisions": [describe(row) for row in rows], "count": count}
+
+    def pending(self) -> set[tuple[str, str]]:
+        path = Path.home() / ".config/agent-remote-mcp/decisions.sqlite3"
+        if not self.backend.roots or not path.exists():
+            return set()
+        with database() as db:
+            rows = db.execute("SELECT DISTINCT root,session FROM decisions WHERE answer IS NULL")
+            return {(Path(row["root"]).name, row["session"]) for row in rows if self.allowed(row)}
+
+    def answer(self, uid: str, answer: str) -> dict[str, Any]:
+        validate_prompt(answer)
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self.find(db, uid)
+            if row["answer"] is None:
+                db.execute(
+                    "UPDATE decisions SET answer=?, answered=? WHERE id=?",
+                    (answer, time.time(), uid),
+                )
+                row = self.find(db, uid)
+            elif row["answer"] != answer:
+                raise ValueError("A different answer is already recorded.")
+            return describe(row)
+
+    def status(self, uid: str) -> dict[str, Any]:
+        with database() as db:
+            return describe(self.find(db, uid))
+
+    def pickup(self, uid: str, token: str, acknowledge: bool) -> dict[str, Any]:
+        with database() as db:
+            row = self.find(db, uid)
+            if not secrets.compare_digest(row["token"].encode(), token.encode()):
+                raise ValueError("Invalid decision pickup token.")
+            if acknowledge and row["delivered"] is None:
+                raise ValueError("Retrieve the answer before acknowledging it.")
+            if row["answer"] is not None:
+                if acknowledge:
+                    db.execute(
+                        "UPDATE decisions SET acknowledged=? WHERE id=? AND acknowledged IS NULL",
+                        (time.time(), uid),
+                    )
+                elif row["delivered"] is None:
+                    db.execute(
+                        "UPDATE decisions SET delivered=? WHERE id=? AND delivered IS NULL",
+                        (time.time(), uid),
+                    )
+                row = self.find(db, uid)
+            return describe(row)
+
+    async def wait(self, uid: str, token: str, timeout: int, acknowledge: bool) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        while True:
+            result = await asyncio.to_thread(self.pickup, uid, token, acknowledge)
+            remaining = deadline - time.monotonic()
+            if result["answer"] is not None or remaining <= 0:
+                return result
+            await asyncio.sleep(min(remaining, 0.5))

@@ -34,6 +34,8 @@ Choose OAuth with automatic registration (DCR). Leave the client ID and secret b
 
 Enable the connector in a chat and ask “Which sessions need my input?”
 
+With control enabled, ask “What decisions are waiting?” The [decision inbox](docs/decisions.md) lets agents ask questions and receive your answers while a terminal menu or draft stays intact.
+
 ## Interactive sessions with cmux or Herdr
 
 By default, `spawn_agent` starts agents in the background. With [cmux or Herdr](docs/adapters.md#choose-an-adapter), it opens interactive sessions where you can send messages, wait for replies and run [slash commands](docs/tools.md#slash-commands) like `/rename Demo` when the agent is idle.

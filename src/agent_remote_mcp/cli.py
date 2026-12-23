@@ -3,9 +3,11 @@
 import argparse
 import asyncio
 import json
+import os
 import shutil
 import signal
 import sys
+import time
 from collections import Counter
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
@@ -74,13 +76,12 @@ def permissions(command: argparse.ArgumentParser) -> None:
     )
 
 
-def notify(port: int, access: Access, title: str, message: str) -> None:
-    """Ask the local server to use its own notification command and environment."""
+def local_tool(port: int, access: Access, name: str, arguments: dict) -> dict:
     request = {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": {"name": "notify_user", "arguments": {"title": title, "message": message}},
+        "params": {"name": name, "arguments": arguments},
     }
     conn = HTTPConnection("127.0.0.1", port, timeout=15)
     try:
@@ -91,19 +92,93 @@ def notify(port: int, access: Access, title: str, message: str) -> None:
             "Accept": "application/json, text/event-stream",
             "Authorization": f"Bearer {read_key(access.path)}",
         }
-        conn.request("POST", "/mcp", json.dumps(request), headers)
+        conn.request("POST", "/mcp", json.dumps(request, ensure_ascii=False).encode(), headers)
         response = conn.getresponse()
         if response.status == 200:
-            result = json.loads(response.read(8192)).get("result", {})
-            if not result.get("isError") and result.get("structuredContent") == {
-                "command_completed": True
-            }:
-                return
+            result = json.loads(response.read(131072)).get("result", {})
+            data = result.get("structuredContent")
+            if not result.get("isError") and isinstance(data, dict):
+                return data
+        if response.status >= 500:
+            raise ConnectionError
     except (HTTPException, OSError, json.JSONDecodeError, AttributeError):
-        raise ValueError("Cannot confirm the notification with the local server.") from None
+        raise ConnectionError(f"Cannot confirm {name} with the local server.") from None
     finally:
         conn.close()
+    raise ValueError(f"{name} failed. Check the arguments and local server configuration.")
+
+
+def notify(port: int, access: Access, title: str, message: str) -> None:
+    result = local_tool(port, access, "notify_user", {"title": title, "message": message})
+    if result.get("command_completed") is True:
+        return
     raise ValueError("Notification failed. Check the message, allow_manual and the server log.")
+
+
+def local_session() -> str:
+    for variable, prefix in (
+        ("AGENT_REMOTE_SESSION_ID", ""),
+        ("HERDR_PANE_ID", "herdr:"),
+        ("CMUX_SURFACE_ID", "cmux:"),
+        ("CODEX_THREAD_ID", "codex/"),
+        ("CLAUDE_CODE_SESSION_ID", "claude/"),
+    ):
+        if value := os.getenv(variable):
+            return prefix + value
+    raise ValueError("Supply --session-id with the exact live session ID.")
+
+
+def decision_request(port: int, access: Access, session_id: str) -> dict:
+    request = json.loads(sys.stdin.read(65537))
+    fields = {"question", "options", "recommendation", "needs_local_presence", "details"}
+    if not isinstance(request, dict) or request.keys() - fields:
+        raise ValueError("Provide one decision request as a JSON object on stdin.")
+    request["session_id"] = session_id
+    request.setdefault("options", [])
+    return local_tool(port, access, "request_decision", request)
+
+
+def decide(port: int, access: Access, session_id: str, resume: str | None) -> None:
+    """Keep the pickup token local. Only print the answer to the requesting agent."""
+    if resume:
+        # Only the local owner can recover a ticket. Never recover by reusable pane ID.
+        from .decisions import database
+
+        with database() as db:
+            row = db.execute(
+                """SELECT id,session AS session_id,token,notification FROM decisions
+                   WHERE id=? AND session=? AND acknowledged IS NULL""",
+                (resume, session_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("No unacknowledged decision for that ID and exact --session-id.")
+            ticket = dict(row)
+    else:
+        ticket = decision_request(port, access, session_id)
+    print(
+        f"Decision {ticket['id']} for {ticket['session_id']}, notification {ticket['notification']}",
+        file=sys.stderr,
+        flush=True,
+    )
+    pickup = {"id": ticket["id"], "token": ticket["token"], "timeout_seconds": 10}
+    retries = 0
+    while True:
+        try:
+            result = local_tool(port, access, "wait_for_decision", pickup)
+        except ConnectionError:
+            # A restart can interrupt a poll. Only retry calls with an existing ticket.
+            if retries >= 10:
+                raise
+            retries += 1
+            time.sleep(1)
+            continue
+        retries = 0
+        if pickup.get("acknowledge"):
+            return
+        if result["answer"] is not None:
+            answer = {key: result[key] for key in ("id", "answer", "needs_local_presence")}
+            print(json.dumps(answer, ensure_ascii=False), flush=True)
+            pickup["acknowledge"] = True
 
 
 def main() -> None:
@@ -132,9 +207,21 @@ def main() -> None:
     permissions(key)
     key.add_argument("--rotate", action="store_true", help="Revoke this key and print a new one.")
     alert = commands.add_parser("notify", help="Send an immediate alert from stdin via local MCP")
-    alert.add_argument("--port", type=int, default=DEFAULT_PORT)
     alert.add_argument("--title", default=SERVER_NAME)
-    alert.add_argument("--allow-control", action="store_true", help="Use the server's control key.")
+    decision = commands.add_parser(
+        "decide", help="Ask for a decision from JSON on stdin and wait for the answer"
+    )
+    decision.add_argument(
+        "--resume", metavar="ID", help="Resume waiting with an exact --session-id."
+    )
+    decision.add_argument(
+        "--session-id", help="Exact session ID if unavailable in the environment."
+    )
+    for local in (alert, decision):
+        local.add_argument("--port", type=int, default=DEFAULT_PORT)
+        local.add_argument(
+            "--allow-control", action="store_true", help="Use the server's control key."
+        )
     hook = commands.add_parser("hook", help="Record a native lifecycle event from stdin")
     hook.add_argument("agent", choices=["agy", "codex"])
     tunnel = commands.add_parser(
@@ -205,8 +292,13 @@ def main() -> None:
     backend = None
     notifications = None
     try:
-        if args.command == "notify":
+        if args.command in ("notify", "decide"):
             mode = Access.CONTROL if args.allow_control else Access.LOCAL
+            if args.command == "decide":
+                if args.resume is not None and (not args.resume or not args.session_id):
+                    parser.error("Use --resume ID with the original --session-id.")
+                decide(args.port, mode, args.session_id or local_session(), args.resume)
+                return
             message = sys.stdin.read(1002).removesuffix("\n")
             if not message.strip() or len(message) > 1000:
                 parser.error("Provide 1 to 1000 characters on stdin.")

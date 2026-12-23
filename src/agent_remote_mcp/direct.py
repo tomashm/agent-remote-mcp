@@ -171,6 +171,7 @@ class Direct:
             and k not in {"CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID"}
         }
         env["AGENT_REMOTE_MANAGED"] = "1"
+        env["AGENT_REMOTE_SESSION_ID"] = job.id
         try:
             process = subprocess.Popen(
                 args,

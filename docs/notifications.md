@@ -30,7 +30,7 @@ Use HTTPS for remote destinations. Commands run directly without a shell. Keep u
 
 ## Immediate alerts
 
-Use `notify_user` when work needs a decision mid-turn. Set `allow_manual = true` on one command in your private `notifications.toml` (mode `600`). For example, choose a program that accepts a title as its first argument and reads the message from standard input.
+Use `notify_user` for a one-way alert or [`request_decision`](decisions.md) to collect an answer. Set `allow_manual = true` on one command in your private `notifications.toml` (mode `600`). For example, choose a program that accepts a title as its first argument and reads the message from standard input.
 
 ```toml
 [[notifiers]]

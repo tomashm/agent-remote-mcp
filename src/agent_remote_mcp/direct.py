@@ -88,6 +88,7 @@ class Job:
     state: State = "working"
     updated: str = field(default_factory=timestamp)
     replies: deque[dict] = field(default_factory=lambda: deque(maxlen=5))
+    dialogue: deque[dict] = field(default_factory=lambda: deque(maxlen=12))
     process: subprocess.Popen[bytes] | None = None
     error: str | None = None
     one_shot: bool = False
@@ -138,6 +139,7 @@ class Direct:
         self.jobs: dict[str, Job] = {}
         self.lock = threading.Lock()
         self.closed = False
+        self.context_projects: set[str] = set()
         self.one_shot_minutes = 60
         self.idle_minutes: int | None = None
 
@@ -183,6 +185,28 @@ class Direct:
             job = self._find(session_id)
             return {**job.summary(), "replies": list(job.replies)[-count:], "screen": None}
 
+    def conversations(self, root: Path, session_id: str | None) -> dict[str, list[dict]]:
+        with self.lock:
+            self._expire()
+            return {
+                sid: list(job.dialogue)
+                for sid, job in self.jobs.items()
+                if job.root == root and (session_id is None or sid == session_id)
+            }
+
+    def _remember(self, job: Job, role: str, text: str) -> None:
+        if job.root.name in self.context_projects:
+            offset = job.dialogue[-1]["offset"] + 1 if job.dialogue else 1
+            job.dialogue.append(
+                {
+                    "role": role,
+                    "text": text[:3000],
+                    "truncated": len(text) > 3000,
+                    "offset": offset,
+                    "at": job.updated,
+                }
+            )
+
     def _start(self, job: Job, text: str) -> None:
         args, payload = invocation(
             job.agent, job.conversation, text, self.spawn_args.get(job.agent, ())
@@ -212,6 +236,7 @@ class Direct:
         job.state = "working"
         job.error = None
         job.updated = timestamp()
+        self._remember(job, "user", text)
         threading.Thread(target=self._finish, args=(job, process, payload), daemon=True).start()
 
     def _finish(self, job: Job, process: subprocess.Popen[bytes], payload: bytes) -> None:
@@ -243,6 +268,7 @@ class Direct:
                 )
             else:
                 job.conversation, answer = response
+                self._remember(job, "assistant", answer)
                 job.replies.append(
                     {"time": job.updated, "text": answer[:3000], "truncated": len(answer) > 3000}
                 )

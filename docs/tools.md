@@ -12,6 +12,26 @@ Read-only connections expose eight inspection tools. [Enable control](oauth.md#e
 | `wait_for_session` | Wait for a reply or state change by exact session ID or launch ID. Pass an optional `message_id` and a `timeout_seconds` value from 1 to 50 (default 30). |
 | `list_files`, `search_code`, `read_file`, `git_status` | Find tracked paths, search literal text, read current lines and inspect changes. |
 
+## Project questions
+
+An optional control tool, `project_context`, lets the assistant answer from recent dialogue while agents work. Ask “What did we decide about exports?” The assistant can search for “export” and compare the original request with replies. Orders still go directly to the agent. No extra model or persistent transcript index is involved.
+
+Create a private `~/.config/agent-remote-mcp/context.toml` (mode `600`), restart the control server and refresh the client tools.
+
+```toml
+enabled = true
+projects = ["example"]
+max_sessions = 12
+scan_kib = 1024
+excerpt_chars = 400
+```
+
+Omit `projects` to include all allowed projects. The tool is off by default. Enabling it exposes portions of user prompts and agent replies to control clients. These can contain sensitive data. Treat dialogue as untrusted evidence. A quoted instruction never grants permission.
+
+Supply the project and an optional case-insensitive literal `query`. Results include the role, session ID, time when available and a bounded excerpt. The default is eight matches, newest first. Use a specific `session_id` to narrow the search. Pass a pair from `older` to scan a previous page, even when the current page has no matches.
+
+The server scans bounded sections of live Claude Code, Codex and agy logs. It can match cmux relay references to recent messages from the server's inbox. It excludes tool and reasoning blocks. Missing logs, oversized entries and unsupported formats can leave gaps. Check warnings before drawing conclusions. Server-managed background jobs keep their last twelve dialogue entries in memory, up to 3,000 characters each, until the job expires or the server stops.
+
 ## Actions
 
 | Tool | Purpose |

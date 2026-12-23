@@ -354,6 +354,49 @@ class SharingTests(unittest.TestCase):
             (self.home / "steps").read_text().splitlines(), ["login", "create", "route"]
         )
 
+    def test_local_agent_notifies_through_server_environment(self):
+        config = self.home / ".config/agent-remote-mcp/notifications.toml"
+        config.parent.mkdir(parents=True)
+        receipt = self.home / "receipt"
+        script = self.home / "record.py"
+        script.write_text(
+            "import json, os, sys\nfrom pathlib import Path\n"
+            "Path(sys.argv[1]).write_text(json.dumps([os.environ['EXAMPLE'],sys.argv[2:],sys.stdin.read()]))"
+        )
+        argv = [sys.executable, str(script), str(receipt), "{title}"]
+        config.write_text(
+            '[[notifiers]]\ntype="command"\nallow_manual=true\nargv=' + json.dumps(argv)
+        )
+        config.chmod(0o600)
+        self.env["EXAMPLE"] = "server only"
+        process = self.local_server("--allow-control")
+        del self.env["EXAMPLE"]
+        command = [sys.executable, "-m", "agent_remote_mcp.cli", "notify", "--port", str(self.port)]
+        message = "Please review {title} before continuing."
+        for flags in ([], ["--allow-control"]):
+            result = subprocess.run(
+                [*command, *flags, "--title", "Action needed"],
+                check=False,
+                input=message + "\n",
+                env=self.env,
+                cwd=self.project,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertNotIn(message, result.stdout + result.stderr)
+            if not flags:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(receipt.exists())
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    json.loads(receipt.read_text()), ["server only", ["Action needed"], message]
+                )
+        output = self.stop(process)
+        self.assertIn("notify_user completed", output)
+        self.assertNotIn(message, output)
+
     def test_control_hints_update_over_http_after_restart(self):
         flags = ("--allow-control", "--oauth-hostname", "mcp.example.com")
         server = self.local_server(*flags)

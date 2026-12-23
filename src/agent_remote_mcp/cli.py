@@ -7,16 +7,17 @@ import shutil
 import signal
 import sys
 from collections import Counter
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 from . import SERVER_NAME, hooks
 from .backend import Adapter
 from .branding import public_urls
-from .http import Access, load_key
+from .http import Access, load_key, read_key
 from .local import cmux_path
 from .projects import projects
 from .sessions import Sessions, discover
-from .sharing import authority, serve_online, share, share_named, vpn_address
+from .sharing import authority, requires_key, serve_online, share, share_named, vpn_address
 
 DEFAULT_PORT = 8377
 
@@ -73,6 +74,38 @@ def permissions(command: argparse.ArgumentParser) -> None:
     )
 
 
+def notify(port: int, access: Access, title: str, message: str) -> None:
+    """Ask the local server to use its own notification command and environment."""
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "notify_user", "arguments": {"title": title, "message": message}},
+    }
+    conn = HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        if not requires_key(HTTPConnection("127.0.0.1", port, timeout=3), access):
+            raise ValueError("Check the local server port and --allow-control setting.")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Authorization": f"Bearer {read_key(access.path)}",
+        }
+        conn.request("POST", "/mcp", json.dumps(request), headers)
+        response = conn.getresponse()
+        if response.status == 200:
+            result = json.loads(response.read(8192)).get("result", {})
+            if not result.get("isError") and result.get("structuredContent") == {
+                "command_completed": True
+            }:
+                return
+    except (HTTPException, OSError, json.JSONDecodeError, AttributeError):
+        raise ValueError("Cannot confirm the notification with the local server.") from None
+    finally:
+        conn.close()
+    raise ValueError("Notification failed. Check the message, allow_manual and the server log.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="agent-remote", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -98,6 +131,10 @@ def main() -> None:
     key = commands.add_parser("key", help="Print the private HTTP API key for the selected access")
     permissions(key)
     key.add_argument("--rotate", action="store_true", help="Revoke this key and print a new one.")
+    alert = commands.add_parser("notify", help="Send an immediate alert from stdin via local MCP")
+    alert.add_argument("--port", type=int, default=DEFAULT_PORT)
+    alert.add_argument("--title", default=SERVER_NAME)
+    alert.add_argument("--allow-control", action="store_true", help="Use the server's control key.")
     hook = commands.add_parser("hook", help="Record a native lifecycle event from stdin")
     hook.add_argument("agent", choices=["agy", "codex"])
     tunnel = commands.add_parser(
@@ -168,6 +205,14 @@ def main() -> None:
     backend = None
     notifications = None
     try:
+        if args.command == "notify":
+            mode = Access.CONTROL if args.allow_control else Access.LOCAL
+            message = sys.stdin.read(1002).removesuffix("\n")
+            if not message.strip() or len(message) > 1000:
+                parser.error("Provide 1 to 1000 characters on stdin.")
+            notify(args.port, mode, args.title, message)
+            print("Notification command completed.")
+            return
         if args.command == "oauth-clients":
             from .oauth import manage_clients
 

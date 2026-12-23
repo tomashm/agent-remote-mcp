@@ -1,4 +1,4 @@
-"""One-shot completion alerts with destinations chosen only by the local operator."""
+"""Immediate and completion alerts with destinations chosen by the local operator."""
 
 import json
 import subprocess
@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import BaseModel, Field, SecretStr, StrictBool, field_validator
 
+from .backend import timestamp, validate_prompt
 from .config import private_config
 from .sessions import Sessions
 
@@ -20,6 +21,7 @@ class Command(BaseModel, extra="forbid"):
     type: Literal["command"]
     argv: list[str] = Field(min_length=1)
     stdin: str = "{message}"
+    allow_manual: StrictBool = False
 
     @field_validator("argv")
     @classmethod
@@ -55,6 +57,13 @@ class Config(BaseModel, extra="forbid"):
     enabled: bool = True
     notify_on_input: bool = False
     notifiers: list[Destination] = Field(min_length=1)
+
+    @field_validator("notifiers")
+    @classmethod
+    def one_manual_command(cls, entries: list[Destination]) -> list[Destination]:
+        if sum(isinstance(d, Command) and d.allow_manual for d in entries) > 1:
+            raise ValueError("Choose at most one command for immediate alerts.")
+        return entries
 
 
 def load_config() -> Config | None:
@@ -151,11 +160,36 @@ class Notifications:
     def __init__(self, backend: Sessions, config: Config):
         self.backend = backend
         self.config = config
+        self.manual = next(
+            (d for d in config.notifiers if isinstance(d, Command) and d.allow_manual), None
+        )
         self.watches: dict[tuple[str, str | None], Watch] = {}
         self.needs_input: set[str] = set()
         self.lock = threading.Lock()
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def notify_user(self, message: str, title: str) -> dict[str, bool]:
+        if not self.manual or self.stopped.is_set():
+            raise ValueError("Immediate notifications are unavailable.")
+        validate_prompt(message)
+        if not title.strip() or not title.isprintable():
+            raise ValueError("Provide a short, single-line title.")
+        try:
+            send(self.manual, title, message)
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            TypeError,
+            LookupError,
+            AttributeError,
+        ):
+            # Command errors can include arguments and private notification text.
+            print(f"{timestamp()} notify_user failed", file=sys.stderr, flush=True)
+            raise ValueError("Notification command failed or timed out.") from None
+        print(f"{timestamp()} notify_user completed", file=sys.stderr, flush=True)
+        return {"command_completed": True}
 
     def watch(self, session_id: str, message_id: str | None) -> dict:
         key = (session_id, message_id.lower() if message_id else None)

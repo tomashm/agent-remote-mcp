@@ -1,4 +1,4 @@
-# Completion notifications
+# Notifications
 
 Ask “Let me know when the API review finishes.” The server checks every three seconds and sends one alert when it sees a working session become idle, need input or fail. A matching direct reply also triggers a message-specific alert. An idle session must start work first. Watches stop when the server exits.
 
@@ -27,6 +27,30 @@ Each `[[notifiers]]` entry receives the session title, state and up to 240 chara
 | `command` | Set `argv = ["/absolute/path/to/notify", "{title}"]`. Arguments and `stdin` accept `{title}` and `{message}`. Standard input defaults to `"{message}"`. |
 
 Use HTTPS for remote destinations. Commands run directly without a shell. Keep untrusted reply text on standard input and out of shell scripts and command lines.
+
+## Immediate alerts
+
+Use `notify_user` when work needs a decision mid-turn. Set `allow_manual = true` on one command in your private `notifications.toml` (mode `600`). For example, choose a program that accepts a title as its first argument and reads the message from standard input.
+
+```toml
+[[notifiers]]
+type = "command"
+allow_manual = true
+argv = ["/absolute/path/to/notify", "{title}"]
+stdin = "{message}"
+```
+
+Restart the server and refresh the connector's tools. Only control clients can request an immediate alert. They supply a message (up to 1000 characters) and an optional single-line title (up to 100 characters). The server runs just the selected command, even when other destinations are configured for completion alerts. Keep secrets out of both fields.
+
+An agent without an MCP connection can call the same tool through a trusted local server running with `--allow-control`.
+
+```sh
+printf '%s\n' 'Please review the pending approval.' | agent-remote notify --allow-control --port 8377
+```
+
+Use the server's port. For plain local `serve`, omit `--allow-control`. The CLI reads the matching private key and contacts only `127.0.0.1`. The command runs with the server's environment, so the calling agent needs no notification credentials.
+
+The server logs the time and command outcome to stderr. A successful result means the command exited with status zero. It cannot confirm device delivery or grant approval. The timeout is ten seconds.
 
 ## Follow a session or message
 

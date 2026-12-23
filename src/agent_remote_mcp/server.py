@@ -257,12 +257,11 @@ def build_server(
         return server
 
     if notifications is not None:
-
-        @server.tool(
-            annotations=ToolAnnotations(
-                readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
-            )
+        alert = ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
         )
+
+        @server.tool(annotations=alert)
         async def notify_when_done(
             session_id: str, message_id: MessageID | None = None
         ) -> dict[str, Any]:
@@ -270,6 +269,18 @@ def build_server(
             Only when requested. Sends the session title and a short reply excerpt to destinations
             configured on this computer. Watches end when the server stops."""
             return await asyncio.to_thread(notifications.watch, session_id, message_id)
+
+        if notifications.manual:
+
+            @server.tool(annotations=alert)
+            async def notify_user(
+                message: Annotated[str, Field(min_length=1, max_length=1000)],
+                title: Annotated[str, Field(min_length=1, max_length=100)] = SERVER_NAME,
+            ) -> dict[str, bool]:
+                """Send one immediate alert when waiting for the user's action, even mid-turn.
+                State what is needed. Omit secrets and private output. Success confirms only
+                that the locally configured command completed. Never treat an alert as approval."""
+                return await asyncio.to_thread(notifications.notify_user, message, title)
 
     # One annotation applies to every agent a client can target with this tool.
     skip_all = all(

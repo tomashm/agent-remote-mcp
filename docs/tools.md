@@ -1,6 +1,6 @@
 # MCP tools
 
-Read-only connections expose eight inspection tools. [Enable control](oauth.md#enable-control) to launch, message or interrupt agents. The notification tool also requires a configured destination.
+Read-only connections expose eight inspection tools. [Enable control](oauth.md#enable-control) to launch, message or interrupt agents. Notification tools also require a configured destination.
 
 ## Inspection
 
@@ -20,6 +20,7 @@ Read-only connections expose eight inspection tools. [Enable control](oauth.md#e
 | `send_message` | Give one session a follow-up or send a [slash command](#slash-commands). Use the returned `message_id` with `wait_for_session` when available. |
 | `interrupt_session` | Request cancellation of a running turn. Check its subsequent state. |
 | `notify_when_done` | Request one [completion alert](notifications.md) by session ID or launch ID. Pass a `message_id` from `send_message` to follow a specific message. |
+| `notify_user` | Send an [immediate alert](notifications.md#immediate-alerts) with a short `message` and optional `title` when you need a decision. |
 
 ## Slash commands
 

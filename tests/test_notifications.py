@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.server.fastmcp.exceptions import ToolError
 from test_direct import install_stubs
 
 from agent_remote_mcp.notifications import (
@@ -77,6 +79,20 @@ class DeliveryTests(unittest.TestCase):
         send(cmd, title, text)
         self.assertFalse(marker.exists())
         self.assertEqual(json.loads(result.read_text()), [[title, text], "Alert: " + text])
+
+    def test_only_one_command_can_accept_immediate_alerts(self):
+        body = '[[notifiers]]\ntype = "command"\nargv = ["/bin/echo"]\nallow_manual = true\n'
+        self.path.write_text(body)
+        self.path.chmod(0o600)
+        self.assertIsNotNone(load_config())
+        for invalid in (
+            body * 2,
+            body.replace("true", '"yes"'),
+            '[[notifiers]]\ntype="webhook"\nurl="https://example.com"\nallow_manual=true',
+        ):
+            self.path.write_text(invalid)
+            with self.assertRaisesRegex(ValueError, "Invalid notifications"):
+                load_config()
 
     def test_multiple_destinations_and_private_errors(self):
         settings = Config.model_validate(
@@ -243,14 +259,62 @@ class WatchTests(unittest.TestCase):
         self.assertFalse(self.service.watches)
 
     def test_disabled_and_read_only_omit_tool(self):
+        manual = Command(type="command", argv=["/bin/echo"], allow_manual=True)
+        enabled = Notifications(self.backend, Config(notifiers=[manual]))
         for server in (
             build_server(self.backend),
-            build_server(self.backend, read_only=True, notifications=self.service),
+            build_server(self.backend, read_only=True, notifications=enabled),
         ):
-            self.assertNotIn("notify_when_done", [t.name for t in asyncio.run(server.list_tools())])
+            names = {t.name for t in asyncio.run(server.list_tools())}
+            self.assertFalse(names & {"notify_when_done", "notify_user"})
+        server = build_server(self.backend, notifications=self.service)
+        self.assertNotIn("notify_user", [t.name for t in asyncio.run(server.list_tools())])
 
 
 class NotificationMCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_immediate_alert_only_runs_the_selected_command(self):
+        backend = Sessions({})
+        command = Command(type="command", argv=["/bin/echo", "{title}"], allow_manual=True)
+        config = Config(notifiers=[Command(type="command", argv=["/bin/false"]), command])
+        service = Notifications(backend, config)
+        server = build_server(backend, notifications=service)
+        tools = {tool.name: tool for tool in await server.list_tools()}
+        manual = tools["notify_user"]
+        self.assertEqual(set(manual.inputSchema["properties"]), {"message", "title"})
+        self.assertEqual(manual.annotations, tools["notify_when_done"].annotations)
+        with (
+            patch("agent_remote_mcp.notifications.send") as send,
+            redirect_stderr(StringIO()) as log,
+        ):
+            for bad in (
+                {"message": " "},
+                {"message": "x" * 1001},
+                {"message": "a\x00b"},
+                {"message": "hello", "title": "line\nbreak"},
+            ):
+                with self.assertRaises(ToolError):
+                    await server.call_tool("notify_user", bad)
+            send.assert_not_called()
+            result = await server.call_tool("notify_user", {"message": "example text"})
+            assert isinstance(result, tuple)
+            self.assertEqual(result[1], {"command_completed": True})
+            send.assert_called_once_with(command, "Agent Remote MCP", "example text")
+            self.assertFalse(service.watches)
+            for error in (
+                subprocess.CalledProcessError(2, "private argv"),
+                subprocess.TimeoutExpired("private argv", 10),
+            ):
+                send.side_effect = error
+                with self.assertRaisesRegex(ToolError, "failed") as failure:
+                    await server.call_tool(
+                        "notify_user", {"title": "example title", "message": "example text"}
+                    )
+                self.assertNotIn("private argv", str(failure.exception))
+        lines = log.getvalue().splitlines()
+        self.assertEqual(len(lines), 3)
+        for line, result_text in zip(lines, ("completed", "failed", "failed"), strict=True):
+            self.assertRegex(line, rf"^\S+T\S+ notify_user {result_text}$")
+
     async def test_watch_survives_tool_return_and_fires_on_native_completion(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         root = home / "project"

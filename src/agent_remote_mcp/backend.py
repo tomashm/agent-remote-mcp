@@ -80,6 +80,12 @@ def uuid(value: object) -> str | None:
     return None
 
 
+def same_uuid(left: object, right: object) -> bool:
+    """Different APIs can return the same UUID in different cases."""
+    value = uuid(left)
+    return value is not None and value == uuid(right)
+
+
 def timestamp(seconds: float | None = None) -> str:
     moment = datetime.now(UTC) if seconds is None else datetime.fromtimestamp(seconds, UTC)
     return moment.isoformat(timespec="milliseconds")

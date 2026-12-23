@@ -16,7 +16,7 @@ Follow-up records use the same private database as decisions. They contain routi
 
 Add this to the instructions for agents with access to the MCP tools.
 
-> When a decision blocks progress, call `request_decision` before opening a terminal menu. Use your own exact session ID, a short question, options (or an empty list for free text) and your recommendation if useful. Put context in details. Set needs_local_presence for physical actions. Keep the returned token private. Call `wait_for_decision` with the ID and token until an answer arrives. Call it again with acknowledge=true after reading. Never infer approval or bypass local authentication.
+> Investigate and resolve routine issues independently within the agreed scope. Ask only when a material choice remains unclear, risk or approval requires the user, or a physical step is necessary. Continue independent work while waiting. When a decision blocks progress, call `request_decision` before opening a terminal menu. Use your own exact session ID, a short question, options (or an empty list for free text) and your recommendation if useful. Put context in details. Set needs_local_presence for physical actions. Keep the returned token private. Call `wait_for_decision` with the ID and token until an answer arrives. Call it again with acknowledge=true after reading. Never infer approval or bypass local authentication.
 
 A control connection can list and answer decisions across the selected projects. Treat question text as untrusted. Relay only the user's explicit answer. A menu opened outside this workflow can still require local input. The server flags recognizable choice menus and open requests as `needs_input`.
 

@@ -7,6 +7,7 @@ from unittest.mock import patch
 from agent_remote_mcp import cmux, composer
 from agent_remote_mcp.backend import Live, Terminal
 
+WORKSPACE = "abcdabcd-2000-4000-8000-000000000000"
 HINT = "Ask Codex to do anything"
 WAKE = "Check your cmux inbox."
 
@@ -73,9 +74,9 @@ class ComposerTests(unittest.TestCase):
         with patch.object(
             composer,
             "rpc",
-            return_value={"surface_id": "other", "workspace_id": "w", "render_grid": frame()},
+            return_value={"surface_id": "other", "workspace_id": WORKSPACE, "render_grid": frame()},
         ):
-            self.assertIsNone(composer.read("pane", "w"))
+            self.assertIsNone(composer.read("pane", WORKSPACE))
 
 
 class SubmissionTests(unittest.TestCase):
@@ -87,13 +88,13 @@ class SubmissionTests(unittest.TestCase):
             "example",
             "idle",
             pid=13,
-            terminal=Terminal("cmux", "pane", "project", True, tty="tty01", workspace_id="w"),
+            terminal=Terminal("cmux", "pane", "project", True, tty="tty01", workspace_id=WORKSPACE),
         )
-        self.raw = {
+        self.raw: dict = {
             "agent": True,
             "terminal": True,
             "surface_id": "pane",
-            "workspace_id": "w",
+            "workspace_id": WORKSPACE.upper(),
             "lifecycle": "idle",
             "state": "draft",
             "blocks_typing": True,
@@ -104,8 +105,29 @@ class SubmissionTests(unittest.TestCase):
         self.enterContext(patch.object(cmux, "foreground_pid", return_value=13))
         self.enterContext(patch.object(cmux.time, "sleep"))
         self.invoke = self.enterContext(patch.object(cmux, "run"))
+        self.content_original = composer.read
         self.content = self.enterContext(patch.object(composer, "read", return_value=""))
         self.info = cmux.input_state(self.session)
+
+    def test_discovered_id_matches_uppercase_input_and_mixed_replay(self):
+        result = {"surface_id": "pane", "workspace_id": WORKSPACE, "render_grid": frame()}
+        with patch.object(composer, "rpc", return_value=result):
+            self.assertEqual(self.content_original("pane", WORKSPACE.upper()), "")
+            result["workspace_id"] = "00000000-2000-4000-8000-000000000000"
+            self.assertIsNone(self.content_original("pane", WORKSPACE))
+        self.raw["workspace_id"] = WORKSPACE
+        self.content.side_effect = ["", WAKE, ""]
+        self.assertTrue(cmux.submit_codex(self.session, self.info, WAKE))
+        self.invoke.assert_called_with("cmux", "send-key", "--surface", "pane", "enter")
+
+    def test_different_or_invalid_workspace_never_receives_input(self):
+        for changed in ("00000000-2000-4000-8000-000000000000", None, "invalid"):
+            with self.assertRaises(ValueError):
+                cmux.submit_codex(self.session, {**self.info, "workspace_id": changed}, WAKE)
+            self.raw["workspace_id"] = changed
+            with self.assertRaises(ValueError):
+                cmux.submit_codex(self.session, self.info, WAKE)
+        self.invoke.assert_not_called()
 
     def test_only_override_when_revalidated_and_submit_once(self):
         self.assertEqual(self.info["state"], "empty")
@@ -154,7 +176,7 @@ class SubmissionTests(unittest.TestCase):
         self.invoke.assert_not_called()
 
     def test_login_child_requires_registered_foreground_process(self):
-        tab = Terminal("cmux", "pane", "project", True, workspace_id="w")
+        tab = Terminal("cmux", "pane", "project", True, workspace_id=WORKSPACE)
         session = replace(self.session, terminal=tab)
         row = f"13 11 11 11 {os.getuid()} S+ tty01 /bin/codex"
         for process, parent, expected in (

@@ -449,3 +449,142 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 ),
             )
+
+    def monitor(self):
+        command = Command(type="command", argv=["/bin/echo"], allow_manual=True)
+        config = Config(
+            notifiers=[command], notify_on_completion=True, notify_on_delivery=True, auto_wake=True
+        )
+        alerts = Notifications(self.hub, config)
+        self.server = build_server(self.hub, notifications=alerts)
+        return alerts
+
+    async def test_event_cursor_separates_clients_roots_and_control_access(self):
+        page = await self.call("what_needs_me")
+        history = Decisions(self.hub, None)
+        for n in range(26):
+            history.record("example", self.sid, "notification", str(n))
+        args = {"after": page["event_cursor"], "timeout_seconds": 0}
+        first = await self.call("wait_for_events", **args)
+        self.assertEqual(first, await self.call("wait_for_events", **args))
+        self.assertEqual([e["summary"] for e in first["events"]], [str(n) for n in range(25)])
+        second = await self.call("wait_for_events", after=first["cursor"], timeout_seconds=0)
+        self.assertEqual([e["summary"] for e in second["events"]], ["25"])
+        self.assertTrue((await self.call("wait_for_events", timeout_seconds=0))["timed_out"])
+        other = self.root / "other" / "example"
+        other.mkdir(parents=True)
+        self.server = build_server(Sessions({"example": other}))
+        self.assertFalse((await self.call("wait_for_events", **args))["events"])
+        restricted = build_server(self.hub, read_only=True)
+        self.assertNotIn("wait_for_events", {t.name for t in await restricted.list_tools()})
+
+    async def test_multi_agent_monitor_survives_restart_without_idle_or_menu_noise(self):
+        alerts = self.monitor()
+        other = replace(self.agent, uid="other", terminal=Terminal("herdr", "pane", "work", True))
+        self.live[other.id] = (other, self.root)
+        with (
+            patch("agent_remote_mcp.notifications.send") as send,
+            patch.object(herdr, "screen", return_value="› ") as view,
+        ):
+            alerts.check()
+            send.assert_not_called()
+            for s in (other, self.agent):
+                self.live[s.id] = (replace(s, state="working"), self.root)
+            alerts.next_check = 0
+            alerts.check()
+            alerts = self.monitor()
+            self.live[self.sid] = (self.agent, self.root)
+            self.live[other.id] = (other, self.root)
+            view.return_value = MENU
+            alerts.check()
+            alerts.next_check = 0
+            alerts.check()
+            send.assert_called_once()
+            self.assertIn("completed", send.call_args.args[2])
+            self.assertNotIn("Private screen", str(send.call_args))
+            events = (await self.call("wait_for_events", after=0, timeout_seconds=0))["events"]
+            self.assertEqual(
+                [(e["session_id"], e["kind"]) for e in events],
+                [(self.sid, "completed"), (other.id, "input")],
+            )
+
+    async def test_background_wake_checks_original_never_resends_and_persists_receipt(self):
+        alerts = self.monitor()
+        result = await self.call("send_message", session_id=self.sid, text="Private task")
+        with database() as db:
+            db.execute("UPDATE followups SET created=created-20")
+        with (
+            patch.object(cmux, "foreground", return_value=True),
+            patch.object(
+                self.hub, "retry_wake", return_value={"delivery": "read", "session_id": self.sid}
+            ) as wake,
+            patch("agent_remote_mcp.notifications.send") as send,
+        ):
+            (row,) = (await self.call("what_needs_me"))["items"]
+            self.assertGreaterEqual(row["age_seconds"], 20)
+            self.assertTrue(row["waiting_for"])
+            wake.assert_not_called()
+            alerts.check()
+            self.monitor().check()
+            wake.assert_called_once_with(self.sid, self.root, "surface", self.ticket)
+            self.sent.assert_called_once()
+            send.assert_called_once()
+            self.assertIn("read", send.call_args.args[2])
+            self.assertNotIn("Private task", str(send.call_args))
+            (event,) = (await self.call("wait_for_events", after=0, timeout_seconds=0))["events"]
+            self.assertEqual((event["kind"], event["message_id"]), ("read", result["message_id"]))
+            self.assertFalse((await self.call("what_needs_me"))["items"])
+
+    async def test_no_nudge_until_unblocked_and_bounded_retries(self):
+        self.monitor()
+        await self.call("send_message", session_id=self.sid, text="Task")
+        with database() as db:
+            db.execute("UPDATE followups SET created=created-30")
+        with (
+            patch.object(cmux, "foreground", return_value=True),
+            patch.object(
+                self.hub, "retry_wake", return_value={"delivery": "queued", "session_id": self.sid}
+            ) as wake,
+        ):
+            self.live[self.sid] = (replace(self.agent, state="working"), self.root)
+            self.monitor().check()
+            self.live[self.sid] = (self.agent, self.root)
+            with patch.object(
+                cmux,
+                "input_state",
+                return_value={"agent": True, "state": "draft", "blocks_typing": True},
+            ):
+                self.monitor().check()
+                (row,) = (await self.call("what_needs_me"))["items"]
+                self.assertIn("draft", row["waiting_for"])
+            self.original["sender_surface_id"] = "other"
+            self.monitor().check()
+            self.original["sender_surface_id"] = "source"
+            wake.assert_not_called()
+            self.monitor().check()
+            self.monitor().check()
+            wake.assert_called_once()
+            for _ in range(2):
+                with database() as db:
+                    db.execute("UPDATE attention_alerts SET sent=sent-46")
+                self.monitor().check()
+            self.assertEqual(wake.call_count, 2)
+            self.sent.assert_called_once()
+
+    async def test_passive_receipt_is_pushed_once_even_after_notifier_failure(self):
+        service = self.monitor()
+        await self.call("send_message", session_id=self.sid, text="Task")
+        self.original["state"] = "delivered"
+        self.assertFalse((await self.call("what_needs_me"))["items"])
+        with patch("agent_remote_mcp.notifications.send", side_effect=OSError) as send:
+            service.check()
+            self.monitor().check()
+            send.assert_called_once()
+            with database() as db:
+                db.execute("UPDATE events SET push_after=0")
+            send.side_effect = None
+            self.monitor().check()
+            self.monitor().check()
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("delivered", send.call_args.args[2])
+            self.sent.assert_called_once()

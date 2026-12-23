@@ -27,6 +27,7 @@ from .backend import (
     Terminal,
     choice_visible,
     project_root,
+    same_uuid,
     startup_prompt,
     timestamp,
     uuid,
@@ -134,7 +135,7 @@ def startup(workspace: dict, agent: Agent, root: Path, launched: bool) -> Startu
             info.get("terminal")
             and info.get("surface_id") == surface
             and workspace.get("workspace_id")
-            and info.get("workspace_id") == workspace["workspace_id"]
+            and same_uuid(info.get("workspace_id"), workspace["workspace_id"])
         ):
             started = launched and bool(info.get("agent"))
             if dialog(info):
@@ -143,7 +144,7 @@ def startup(workspace: dict, agent: Agent, root: Path, launched: bool) -> Startu
                 started = any(
                     foreground_pid(tab.get("tty"), agent) is not None
                     for ws in workspaces()
-                    if ws["id"] == workspace["workspace_id"]
+                    if same_uuid(ws["id"], workspace["workspace_id"])
                     for pane in ws["panes"]
                     for tab in pane["surfaces"]
                     if tab["id"] == surface
@@ -183,7 +184,7 @@ def external_inbox(*, create: bool) -> dict[str, str]:
                 current.get("terminal")
                 and not current.get("agent")
                 and current.get("surface_id") == surface
-                and current.get("workspace_id") == workspace
+                and same_uuid(current.get("workspace_id"), workspace)
             ):
                 return {"CMUX_WORKSPACE_ID": workspace, "CMUX_SURFACE_ID": surface}
         if not create:
@@ -514,7 +515,7 @@ def sync_name(surface: str, workspace: str, title: str) -> None:
         return
     # Count all tabs, including browsers and terminals without a registered agent.
     for ws in workspaces():
-        if ws["id"] == workspace:
+        if same_uuid(ws["id"], workspace):
             tabs = [tab["id"] for pane in ws["panes"] for tab in pane["surfaces"]]
             if tabs == [surface]:
                 rpc("workspace.rename", workspace_id=workspace, title=title)
@@ -529,9 +530,10 @@ def submit_codex(session: Live, info: dict, text: str, message_id: str | None = 
     if (
         not terminal
         or not (terminal.tty or terminal.workspace_id)
-        or not workspace
+        or not isinstance(workspace, str)
+        or not uuid(workspace)
         or not session.pid
-        or (terminal.workspace_id and terminal.workspace_id != workspace)
+        or (terminal.workspace_id and not same_uuid(terminal.workspace_id, workspace))
         or not info.get("agent")
         or dialog(info)
         or info.get("state") != "empty"
@@ -549,6 +551,10 @@ def submit_codex(session: Live, info: dict, text: str, message_id: str | None = 
             or (active.state != "idle" and not (cleanup and active.state == "working"))
             or not active.terminal
             or active.terminal.recovered
+            or (
+                active.terminal.workspace_id
+                and not same_uuid(active.terminal.workspace_id, workspace)
+            )
             or (active.id, active.pid, active.cwd) != (session.id, session.pid, session.cwd)
         ):
             return False
@@ -556,7 +562,7 @@ def submit_codex(session: Live, info: dict, text: str, message_id: str | None = 
         return bool(
             current.get("terminal")
             and current.get("surface_id") == surface
-            and current.get("workspace_id") == workspace
+            and same_uuid(current.get("workspace_id"), workspace)
             and current.get("agent")
             and not dialog(current)
             and foreground(session)
@@ -650,7 +656,7 @@ def slash_command(session: Live, text: str) -> str | None:
             time.sleep(0.25)
             _, after = check_target(pid)
             if (
-                after["workspace_id"] != info["workspace_id"]
+                not same_uuid(after["workspace_id"], info["workspace_id"])
                 or after.get("blocks_typing")
                 or not prompt_empty(session, after)
             ):
@@ -692,6 +698,27 @@ def outgoing(session: Live, message_id: str) -> dict:
     if not matches or matches[0]["sender_surface_id"] != sender:
         raise ValueError("No matching outgoing message in this terminal's recent inbox.")
     return matches[0]
+
+
+def wake_blocker(session: Live) -> str | None:
+    """Explain a queued receipt without exposing the screen or the draft."""
+    if session.state == "working":
+        return "The agent is working. Waiting for its next inbox check."
+    if session.state == "needs_input":
+        return "The agent needs input before it can collect the message."
+    if session.state != "idle" or not session.pid or not session.can_send:
+        return "Cannot verify an idle agent."
+    try:
+        info = input_state(session)
+        if not info.get("agent") or not foreground(session):
+            return "Cannot verify the foreground agent."
+        if dialog(info) or waiting(session, info):
+            return "A terminal selection needs attention."
+        if info.get("blocks_typing") or not prompt_empty(session, info):
+            return "A draft or blocked prompt prevents a safe wake-up."
+    except (OSError, ValueError, KeyError, TypeError):
+        return "Cannot verify the terminal input."
+    return None
 
 
 def wake(session: Live, message_id: str) -> str:
@@ -779,7 +806,11 @@ def confirm(session: Live, message_id: str) -> dict:
             try:
                 reason = wake(session, message_id) or reason
             except (OSError, ValueError, KeyError, TypeError):
-                reason = "Could not confirm a safe wake-up on this terminal."
+                reason = (
+                    "The agent is working. Waiting for its next inbox check."
+                    if session.state == "working"
+                    else "Could not confirm a safe wake-up on this terminal."
+                )
         if attempt < 7:
             time.sleep(0.25)
     return {

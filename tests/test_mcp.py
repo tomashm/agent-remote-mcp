@@ -45,6 +45,7 @@ DECISIONS = {
     "answer_decision",
     "wait_for_decision",
     "what_needs_me",
+    "wait_for_events",
 }
 
 
@@ -769,7 +770,8 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                         assert tool.annotations is not None
                         self.assertIs(
                             tool.annotations.readOnlyHint,
-                            tool.name in READ | {"list_decisions", "what_needs_me"},
+                            tool.name
+                            in READ | {"list_decisions", "what_needs_me", "wait_for_events"},
                         )
                         self.assertIs(
                             tool.annotations.destructiveHint,

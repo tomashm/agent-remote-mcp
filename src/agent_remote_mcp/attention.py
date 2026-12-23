@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import cmux, herdr
+from . import cmux, herdr, monitor
 from .backend import Live, choice_visible, startup_prompt, timestamp
 from .decisions import ACK_TIMEOUT, Decisions, database
 from .sessions import describe
@@ -69,11 +69,23 @@ class Attention:
         self.backend = inbox.backend
         self.decision_cli = decision_cli
         self.blocked: set[tuple[str, str]] = set()
+        self.idle_checks: dict[tuple[Path, str], tuple[str | None, float]] = {}
+
+    def started(self, result: dict) -> dict:
+        """Remember fast managed turns even if they finish before the first scan."""
+        alerts = self.inbox.notifications
+        if alerts and alerts.config.notify_on_completion and result.get("state") == "working":
+            key = (str(self.backend.roots[result["project"]]), result["id"])
+            try:
+                monitor.observe(self.inbox, {key: "working"}, set())
+            except (sqlite3.Error, OSError, ValueError):
+                result["tracking_error"] = "Could not monitor this turn. Check its result."
+        return result
 
     def track(self, result: dict) -> dict:
         """Persist references, never task text. A storage error must not invite a resend."""
         if "_root" in result:
-            if result["delivery"] in ("delivered", "read") or result.get("_activity"):
+            if result.get("_activity"):
                 return result
             root = result["_root"]
             status = result["delivery"]
@@ -85,6 +97,17 @@ class Attention:
         uid = secrets.token_hex(12)
         try:
             with database() as db:
+                if status in ("read", "delivered"):
+                    if result.get("message_id"):
+                        monitor.receipt(
+                            self.inbox,
+                            db,
+                            str(root),
+                            result["session_id"],
+                            result["message_id"],
+                            status,
+                        )
+                    return result
                 db.execute(
                     """INSERT INTO followups(id,root,created,session,target,original,status,workspace,waiting_for)
                        VALUES(?,?,?,?,?,?,?,?,?)""",
@@ -111,7 +134,11 @@ class Attention:
             raise ValueError(
                 "This agent is waiting for a decision. Use list_decisions and answer_decision."
             )
-        return self.track(self.backend.send(sid, text, idle_in=idle_in))
+        result = self.backend.send(sid, text, idle_in=idle_in)
+        started = result.pop("_started", None)
+        if started and (error := self.started(started).get("tracking_error")):
+            result["tracking_error"] = error
+        return self.track(result)
 
     def ask_helper(self, sid: str, helper: str, question: str | None, choice: str | None) -> dict:
         session, root = self.backend.resolve(sid)
@@ -191,15 +218,20 @@ class Attention:
             raise ValueError("Answer the pending decision first.")
         result = self.backend.retry_wake(row["session"], root, row["target"], row["original"])
         if result["delivery"] in ("read", "delivered"):
-            with database() as db:
-                db.execute("DELETE FROM followups WHERE id=?", (uid,))
+            self.confirmed(row, result["delivery"])
         return result
 
-    def outstanding(self, live: dict[str, tuple[Live, Path]]) -> list[dict]:
+    def confirmed(self, row: sqlite3.Row, status: str) -> None:
+        with database() as db:
+            if db.execute("DELETE FROM followups WHERE id=?", (row["id"],)).rowcount:
+                monitor.receipt(
+                    self.inbox, db, row["root"], row["session"], row["original"], status
+                )
+
+    def outstanding(self, live: dict[str, tuple[Live, Path]], *, recover: bool) -> list[dict]:
         with database() as db:
             rows = db.execute("SELECT * FROM followups ORDER BY created").fetchall()
         items = []
-        done = []
         for row in rows:
             if not self.inbox.allowed(row):
                 continue
@@ -207,8 +239,12 @@ class Attention:
             sid = row["session"]
             status = row["status"]
             original = row["original"]
+            reason = row["waiting_for"]
+            if sid and not original:
+                reason = "No matching receipt is available. Check the agent's reply."
             if original:
                 status = "unknown"
+                reason = "Cannot verify the original recipient or return address."
                 if sid in live:
                     session, root = live[sid]
                     terminal = session.terminal
@@ -220,10 +256,22 @@ class Attention:
                     ):
                         try:
                             status = cmux.outgoing(session, original)["state"]
+                            if status == "queued":
+                                reason = cmux.wake_blocker(session)
+                                if not reason and (project, sid) in self.inbox.pending():
+                                    reason = "Answer the pending decision first."
+                                if not reason and recover and monitor.reserve_wake(row):
+                                    result = self.follow_up(row["id"], "wake")
+                                    status = result["delivery"]
+                                    reason = result.get("delivery_note")
+                                if not reason:
+                                    reason = "Waiting for the agent to check its inbox."
+                            elif status == "failed":
+                                reason = "The terminal reported failed delivery."
                         except (OSError, ValueError, KeyError, TypeError):
-                            pass
+                            reason = "Could not verify the inbox or a safe wake-up."
                 if status in ("delivered", "read"):
-                    done.append((row["id"],))
+                    self.confirmed(row, status)
                     continue
             items.append(
                 {
@@ -235,19 +283,20 @@ class Attention:
                     "status": status,
                     "message_id": original[:8] if original else None,
                     "workspace": row["workspace"],
-                    "waiting_for": row["waiting_for"],
+                    "waiting_for": reason,
+                    "age_seconds": max(0, int(time.time() - row["created"])),
                     "overdue": status == "failed" or time.time() - row["created"] >= ACK_TIMEOUT,
                     "next": "wake"
                     if original and status == "queued"
                     else "verify before dismissing",
                 }
             )
-        if done:
-            with database() as db:
-                db.executemany("DELETE FROM followups WHERE id=?", done)
         return items
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, sent: set[str] | None = None) -> dict[str, Any]:
+        # Only the local monitor may wake an agent. A voice briefing never types.
+        alerts = self.inbox.notifications if sent is not None else None
+        cursor = self.inbox.events(None)["cursor"]
         live, warnings = self.backend.external()
         questions = self.inbox.listing(False, 0, -1)["decisions"]
         questions.sort(key=lambda q: q["status"] != "open")
@@ -268,10 +317,25 @@ class Attention:
             items.append(item)
         pending = {(q["project"], q["session_id"]) for q in questions if q["status"] == "open"}
         observed = {}
+        states = {}
+        now = time.monotonic()
+        idle_checks = {}
         for session, root in live.values():
             if (root.name, session.id) in pending:
+                states[str(root), session.id] = "needs_input"
                 continue
+            # Revisit unchanged idle terminals on the slower screen scan. Busy,
+            # newly idle and previously blocked agents always get a fresh check.
+            key = (root, session.id)
+            if alerts and session.updated and session.state == "idle" and key in self.idle_checks:
+                updated, checked = self.idle_checks[key]
+                if updated == session.updated and now - checked < 30:
+                    idle_checks[key] = (updated, checked)
+                    continue
             reason = blocker(session, root)
+            if not reason and session.state == "idle":
+                idle_checks[key] = (session.updated, now)
+            states[str(root), session.id] = "needs_input" if reason else session.state
             observed[(root.name, session.id)] = reason.get("question") or reason.get("waiting_for")
             if reason:
                 items.append(
@@ -283,7 +347,19 @@ class Attention:
                         "next": "inspect session, preserve local approvals",
                     }
                 )
-        items.extend(self.outstanding(live))
+        if alerts:
+            self.idle_checks = idle_checks
+        if alerts and alerts.config.notify_on_completion:
+            for job in self.backend.direct.list_sessions(False):
+                root = self.backend.roots[job["project"]]
+                states[str(root), job["id"]] = job["state"]
+            monitor.observe(self.inbox, states, sent or set())
+        items.extend(
+            self.outstanding(
+                live,
+                recover=bool(alerts and alerts.config.auto_wake and not alerts.stopped.is_set()),
+            )
+        )
         for item in items:
             entry = live.get(item["session_id"])
             if entry and entry[1].name == item["project"]:
@@ -300,14 +376,18 @@ class Attention:
             "count": len(items),
             "warnings": warnings,
             "recent_attention": recent,
+            "event_cursor": cursor,
         }
 
-    def check(self) -> None:
+    def check(self, sent: set[str]) -> None:
         """Batch persistent blockers. Reserve each alert before calling the local command."""
         alerts = self.inbox.notifications
-        if not alerts or not alerts.manual:
+        if not alerts:
             return
-        snapshot = self.snapshot()
+        snapshot = self.snapshot(sent)
+        monitor.flush(self.inbox)
+        if not alerts.config.notify_on_attention:
+            return
         blocked = set()
         due = set()
         for item in snapshot["items"]:

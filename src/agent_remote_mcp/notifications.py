@@ -60,6 +60,9 @@ class Config(BaseModel, extra="forbid"):
     enabled: bool = True
     notify_on_input: bool = False
     notify_on_attention: StrictBool = False
+    notify_on_completion: StrictBool = False
+    notify_on_delivery: StrictBool = False
+    auto_wake: StrictBool = False
     notifiers: list[Destination] = Field(min_length=1)
 
     @field_validator("notifiers")
@@ -171,7 +174,7 @@ class Notifications:
         )
         self.watches: dict[tuple[str, str | None], Watch] = {}
         self.needs_input: set[str] = set()
-        self.attention_check: Callable[[], None] | None = None
+        self.attention_check: Callable[[set[str]], None] | None = None
         self.record: Callable[[str, str, str, str], None] | None = None
         self.next_check = 0.0
         self.lock = threading.Lock()
@@ -267,26 +270,37 @@ class Notifications:
             and not self.stopped.is_set()
             and time.monotonic() >= self.next_check
         ):
-            self.next_check = time.monotonic() + 30
-            self.attention_check()
+            active = (
+                self.config.notify_on_completion
+                or self.config.notify_on_delivery
+                or self.config.auto_wake
+            )
+            self.next_check = time.monotonic() + (3 if active else 30)
+            self.attention_check(sent)
 
     def deliver(self, details: dict) -> None:
         title, message = alert(details)
         if self.record and details.get("project"):
             self.record(details["project"], details["id"], "notification", message)
+        self.broadcast(title, message)
+
+    def broadcast(self, title: str, message: str) -> bool:
+        delivered = False
         for destination in self.config.notifiers:
             if self.stopped.is_set():
-                return
+                break
             try:
                 send(destination, title, message)
+                delivered = True
             except (
                 OSError,
                 HTTPException,
                 subprocess.SubprocessError,
                 ValueError,
                 TypeError,
-                KeyError,
-                IndexError,
+                LookupError,
+                AttributeError,
             ):
                 # Provider exceptions can contain credentials, command arguments or session text.
                 print(f"Notification failed ({destination.type}).", file=sys.stderr)
+        return delivered

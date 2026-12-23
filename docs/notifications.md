@@ -58,7 +58,7 @@ Ask “Who just notified me and what did they need?” With control access, `wha
 
 Pass the exact `session_id` to `notify_user` when available. The local `agent-remote notify` command detects its session like `decide` or accepts `--session-id`. Alerts without a session do not get attributed to an agent. Decision questions, detected input requests, delivery problems and completion alerts also update the record. Repeated checks of one open prompt keep the original timestamp.
 
-The server keeps one event per project root and session in its private decision database. A summary can include up to 160 characters from a question or notification. To change the defaults, create `~/.config/agent-remote-mcp/attention.toml` with permissions `600` and restart the server.
+The server keeps the latest event per project root and session and a chronological event log in its private decision database. A summary can include up to 160 characters from a question or notification. To change the defaults, create `~/.config/agent-remote-mcp/attention.toml` with permissions `600` and restart the server.
 
 ```toml
 retention_days = 7
@@ -71,9 +71,31 @@ Use `include_summary = false` for timing and kind only, or `retention_days = 0` 
 
 Set `notify_on_attention = true` above the first `[[notifiers]]` in the private file. Enable `allow_manual` on one command. This setting defaults to false. The command receives a generic reminder to check the [briefing](decisions.md), without project names, screen text or message contents. Decision requests still send their own question immediately.
 
-The server checks about every 30 seconds. Two consecutive scans must see the same session waiting for input. Failed deliveries and overdue answers, sends or launches also trigger a reminder. The grace period for missing receipts is 60 seconds. New items share one alert per check. The server remembers alerts across restarts for up to seven days and retries a failed command on the next check.
+The default check interval is about 30 seconds. Two consecutive scans must see the same session waiting for input. Failed deliveries and overdue answers, sends or launches also trigger a reminder. The grace period for missing receipts is 60 seconds. New items share one alert per check. The server remembers alerts across restarts for up to seven days and retries a failed command on the next check.
 
 Keep `notify_on_input = false` for private reminders. If enabled, the existing session alerts with excerpts take priority for terminal input.
+
+## Automatic updates
+
+Select any of these options above the first `[[notifiers]]` in the private configuration. Each defaults to false.
+
+```toml
+notify_on_completion = true
+notify_on_delivery = true
+auto_wake = true
+```
+
+- Completion monitoring covers all selected projects, including native sessions, cmux and Herdr. The server reports an observed working turn becoming idle or failed. A turn ending does not guarantee success. A session disappearing, waiting for input or already idle at startup does not count. A short external turn between scans can go unseen.
+- Delivery alerts require a matching cmux receipt. They distinguish delivery or pickup from an agent reply. Each automatic batch contains short identifiers and states, without task text, titles or reply excerpts. If every destination fails, the server retries after a minute for up to a day.
+- Automatic recovery checks the original queued message, sender, project and terminal. It can nudge an idle agent twice in the first day, starting after 15 seconds with at least 45 seconds between attempts on a terminal. It never resends the task or chooses a menu item. A draft, decision or uncertain identity blocks typing. Other adapters lack matching inbox receipts. Check their replies before retrying.
+
+These options enable checks about every three seconds plus scan time. Unchanged idle screens are rechecked about every 30 seconds. Keep `notify_on_attention` enabled for stalled deliveries and terminal prompts. Ask for `what_needs_me` to see the age and reason for each unresolved delivery.
+
+### During a conversation
+
+Use `wait_for_events(after=event_cursor)` with the cursor from `what_needs_me`. Reuse the returned `cursor` even after a timeout. Each client can independently read up to 25 events at a time in order. Omit `after` to start now or use zero for retained history. A wait lasts up to 50 seconds. Use `timeout_seconds=0` to poll once. The history settings above also apply to this control-only tool. Pending automatic notifications can retain routing metadata for up to one day.
+
+The client must keep a wait open or poll at conversational pauses. The server cannot start speech in a suspended app. Configured phone alerts work independently of a conversation.
 
 ## Follow a session or message
 

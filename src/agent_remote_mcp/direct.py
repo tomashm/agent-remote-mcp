@@ -268,7 +268,7 @@ class Direct:
             if not job.conversation:
                 raise ValueError("No completed turn to resume. Start a new session.")
             self._start(job, text)
-            return {"session_id": job.id, "delivery": "submitted"}
+            return {"session_id": job.id, "delivery": "submitted", "_started": job.summary()}
 
     def interrupt(self, session_id: str) -> dict:
         with self.lock:

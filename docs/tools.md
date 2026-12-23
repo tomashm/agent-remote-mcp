@@ -29,6 +29,7 @@ These tools require control access. See the [agent instruction template and loca
 | Tool | Purpose |
 | --- | --- |
 | `what_needs_me` | Start a spoken briefing. Check `count`, page with `offset` and `limit`, and report warnings. |
+| `wait_for_events` | Follow decisions, reminders, receipts and monitored turns across projects. Start with the briefing’s `event_cursor` and reuse each returned `cursor`. |
 | `follow_up` | On request, use a briefing item's `id` to wake a queued cmux message, resume an overdue decision or dismiss a verified reminder. |
 | `ask_helper` | Ask another idle agent in the same project to inspect a stuck terminal. Optional when [helpers](spawn.md#delivery-fallbacks) are enabled. |
 | `request_decision` | Ask a question from your exact session, save it and trigger the configured alert. |

@@ -2,7 +2,7 @@
 
 import re
 
-from .backend import choice_visible
+from .backend import choice_visible, same_uuid
 from .local import rpc
 
 
@@ -94,9 +94,8 @@ def read(surface: str, workspace: str) -> str | None:
             max_scrollback_rows=0,
         )
         grid = result["render_grid"]
-        if (
-            result["surface_id"] == grid["surface_id"] == surface
-            and result["workspace_id"] == workspace
+        if result["surface_id"] == grid["surface_id"] == surface and same_uuid(
+            result["workspace_id"], workspace
         ):
             return content(grid)
     except (ValueError, KeyError, TypeError, AttributeError, OSError, IndexError):

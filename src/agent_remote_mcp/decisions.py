@@ -54,6 +54,12 @@ def database() -> Generator[sqlite3.Connection]:
         db.execute("""CREATE TABLE IF NOT EXISTS last_attention(
             root TEXT NOT NULL, session TEXT NOT NULL, created REAL NOT NULL,
             kind TEXT NOT NULL, summary TEXT, blocked INTEGER DEFAULT 0, PRIMARY KEY(root,session))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS events(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, root TEXT NOT NULL, session TEXT NOT NULL,
+            created REAL NOT NULL, kind TEXT NOT NULL, summary TEXT, message_id TEXT,
+            push_after REAL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS working(
+            root TEXT NOT NULL, session TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(root,session))""")
         yield db
 
 
@@ -95,16 +101,71 @@ class Decisions:
             return
         try:
             root = get_project(self.backend.roots, project)
-            summary = " ".join(text.split())[:160] if self.history.include_summary else None
             with database() as db:
-                db.execute(
-                    """INSERT INTO last_attention(root,session,created,kind,summary)
-                       VALUES(?,?,?,?,?) ON CONFLICT(root,session) DO UPDATE SET
-                       created=excluded.created,kind=excluded.kind,summary=excluded.summary""",
-                    (str(root), sid, time.time(), kind, summary),
-                )
+                self.event(db, str(root), sid, kind, text)
         except (OSError, ValueError, sqlite3.Error):
             print("Could not store attention history.", file=sys.stderr)
+
+    def event(
+        self,
+        db: sqlite3.Connection,
+        root: str,
+        sid: str,
+        kind: str,
+        text: str,
+        *,
+        message_id: str | None = None,
+        push: bool = False,
+    ) -> None:
+        """Commit the transition, voice event and any pending push together."""
+        now = time.time()
+        keep = self.history.retention_days
+        summary = " ".join(text.split())[:160] if keep and self.history.include_summary else None
+        if keep:
+            db.execute(
+                """INSERT INTO last_attention(root,session,created,kind,summary)
+                   VALUES(?,?,?,?,?) ON CONFLICT(root,session) DO UPDATE SET
+                   created=excluded.created,kind=excluded.kind,summary=excluded.summary""",
+                (root, sid, now, kind, summary),
+            )
+        if keep or push:
+            db.execute(
+                """INSERT INTO events(root,session,created,kind,summary,message_id,push_after)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (root, sid, now, kind, summary, message_id, now if push else None),
+            )
+
+    def events(self, after: int | None) -> dict:
+        """A missing cursor starts at the current end. Each client keeps its own position."""
+        if not self.history.retention_days:
+            return {"events": [], "cursor": 0, "disabled": True}
+        roots = [str(p) for p in self.backend.roots.values() if p.is_dir() and p.resolve() == p]
+        scope = ",".join("?" for _ in roots)
+        with database() as db:
+            if after is None:
+                cursor = db.execute(
+                    "SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='events'"
+                ).fetchone()[0]
+                return {"events": [], "cursor": cursor}
+            rows = db.execute(
+                f"""SELECT * FROM events WHERE seq>? AND root IN ({scope}) AND created>?
+                    ORDER BY seq LIMIT 25""",
+                (after, *roots, time.time() - self.history.retention_days * 86400),
+            ).fetchall()
+        return {
+            "cursor": rows[-1]["seq"] if rows else after,
+            "events": [
+                {
+                    "project": Path(row["root"]).name,
+                    "session_id": row["session"],
+                    "at": timestamp(row["created"]),
+                    "kind": row["kind"],
+                    "summary": row["summary"] if self.history.include_summary else None,
+                    "message_id": row["message_id"],
+                }
+                for row in rows
+            ],
+        }
 
     def recent(self, observed: dict[tuple[str, str], str | None]) -> dict[tuple[str, str], dict]:
         """Timestamp the transition into a blocker, never the poll that re-reads it."""
@@ -118,6 +179,11 @@ class Decisions:
             return {}
         scope = ",".join("?" for _ in roots)
         with database() as db:
+            db.execute(
+                f"""DELETE FROM events WHERE root IN ({scope}) AND created<=?
+                   AND (push_after IS NULL OR created<=?)""",
+                (*roots.values(), now - self.history.retention_days * 86400, now - 86400),
+            )
             db.execute(
                 f"DELETE FROM last_attention WHERE root IN ({scope}) AND created<=?",
                 (*roots.values(), now - self.history.retention_days * 86400),
@@ -141,6 +207,10 @@ class Decisions:
             )
             if not self.history.include_summary:
                 db.execute(
+                    f"UPDATE events SET summary=NULL WHERE root IN ({scope}) AND summary IS NOT NULL",
+                    tuple(roots.values()),
+                )
+                db.execute(
                     f"UPDATE last_attention SET summary=NULL WHERE root IN ({scope})",
                     tuple(roots.values()),
                 )
@@ -149,13 +219,20 @@ class Decisions:
                     continue
                 key = (roots[project], sid)
                 if reason:
-                    db.execute(
+                    changed = db.execute(
                         """INSERT INTO last_attention(root,session,created,kind,summary,blocked)
                         VALUES(?,?,?,'input',?,1) ON CONFLICT(root,session) DO UPDATE SET
                         created=excluded.created,kind='input',summary=excluded.summary,blocked=1
                         WHERE blocked=0""",
                         (*key, now, reason[:160] if self.history.include_summary else None),
-                    )
+                    ).rowcount
+                    if changed:
+                        db.execute(
+                            """INSERT INTO events(root,session,created,kind,summary)
+                               SELECT root,session,created,kind,summary FROM last_attention
+                               WHERE root=? AND session=?""",
+                            key,
+                        )
                 else:
                     db.execute(
                         "UPDATE last_attention SET blocked=0 WHERE root=? AND session=? AND blocked=1",

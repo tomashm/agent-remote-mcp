@@ -92,6 +92,30 @@ class NativeTests(unittest.TestCase):
         self.cli = Direct({self.root.name: self.root})
         self.addCleanup(self.cli.close)
 
+    def test_one_shot_process_exits_and_only_its_report_expires_by_default(self):
+        self.cli.one_shot_minutes = 1
+        other = self.cli.spawn(self.root, "claude", "regular")["id"]
+        self.finished(other)
+        for agent in AGENTS:
+            sid = self.cli.spawn(self.root, agent, "inspect", one_shot=True)["id"]
+            row = self.finished(sid)
+            self.assertEqual(row["replies"][0]["text"], "first inspect")
+            self.assertTrue(row["one_shot"])
+            self.assertFalse(row["can_send"] or row["can_interrupt"])
+            self.assertIsNone(self.cli.jobs[sid].process)
+            with self.assertRaisesRegex(ValueError, "one-shot"):
+                self.cli.send(sid, "continue")
+            with patch(
+                "agent_remote_mcp.direct.time.monotonic", return_value=time.monotonic() + 61
+            ):
+                self.assertFalse(self.cli.owns(sid))
+                self.assertTrue(self.cli.owns(other))
+        self.cli.idle_minutes = 1
+        busy = self.cli.spawn(self.root, "codex", "busy", one_shot=True)["id"]
+        with patch("agent_remote_mcp.direct.time.monotonic", return_value=time.monotonic() + 3600):
+            self.assertFalse(self.cli.owns(other))
+            self.assertTrue(self.cli.owns(busy))
+
     def finished(self, sid):
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:

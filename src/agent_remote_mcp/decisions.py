@@ -6,18 +6,27 @@ import os
 import secrets
 import sqlite3
 import stat
+import sys
 import time
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, Field, StrictBool
+
 from .backend import timestamp, validate_prompt
+from .config import private_config
 from .notifications import Notifications
 from .projects import get_project
 from .sessions import Sessions
 
 ACK_TIMEOUT = 60
+
+
+class History(BaseModel, extra="forbid"):
+    retention_days: int = Field(default=7, ge=0, le=365, strict=True)
+    include_summary: StrictBool = True
 
 
 @contextmanager
@@ -42,6 +51,9 @@ def database() -> Generator[sqlite3.Connection]:
             target TEXT, original TEXT, status TEXT NOT NULL, workspace TEXT, waiting_for TEXT)""")
         db.execute("""CREATE TABLE IF NOT EXISTS attention_alerts(
             root TEXT NOT NULL, item TEXT NOT NULL, sent REAL NOT NULL, PRIMARY KEY(root,item))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS last_attention(
+            root TEXT NOT NULL, session TEXT NOT NULL, created REAL NOT NULL,
+            kind TEXT NOT NULL, summary TEXT, blocked INTEGER DEFAULT 0, PRIMARY KEY(root,session))""")
         yield db
 
 
@@ -76,6 +88,92 @@ class Decisions:
     def __init__(self, backend: Sessions, notifications: Notifications | None):
         self.backend = backend
         self.notifications = notifications
+        self.history = private_config("attention", History) or History()
+
+    def record(self, project: str, sid: str, kind: str, text: str) -> None:
+        if not self.history.retention_days:
+            return
+        try:
+            root = get_project(self.backend.roots, project)
+            summary = " ".join(text.split())[:160] if self.history.include_summary else None
+            with database() as db:
+                db.execute(
+                    """INSERT INTO last_attention(root,session,created,kind,summary)
+                       VALUES(?,?,?,?,?) ON CONFLICT(root,session) DO UPDATE SET
+                       created=excluded.created,kind=excluded.kind,summary=excluded.summary""",
+                    (str(root), sid, time.time(), kind, summary),
+                )
+        except (OSError, ValueError, sqlite3.Error):
+            print("Could not store attention history.", file=sys.stderr)
+
+    def recent(self, observed: dict[tuple[str, str], str | None]) -> dict[tuple[str, str], dict]:
+        """Timestamp the transition into a blocker, never the poll that re-reads it."""
+        now = time.time()
+        roots = {
+            name: str(p)
+            for name, p in self.backend.roots.items()
+            if p.is_dir() and p.resolve() == p
+        }
+        if not roots:
+            return {}
+        scope = ",".join("?" for _ in roots)
+        with database() as db:
+            db.execute(
+                f"DELETE FROM last_attention WHERE root IN ({scope}) AND created<=?",
+                (*roots.values(), now - self.history.retention_days * 86400),
+            )
+            if not self.history.retention_days:
+                return {}
+            # Recover alerts for outstanding sends across restarts, even if a notifier
+            # ran before the per-session record was saved.
+            db.execute(
+                f"""INSERT OR IGNORE INTO last_attention(root,session,created,kind,summary)
+                    SELECT f.root,f.session,max(a.sent),'delivery',
+                           CASE WHEN ? THEN 'Unconfirmed message delivery' END
+                    FROM followups f JOIN attention_alerts a ON a.root=f.root AND a.item=f.id
+                    WHERE f.root IN ({scope}) AND f.session IS NOT NULL AND a.sent>?
+                    GROUP BY f.root,f.session""",
+                (
+                    self.history.include_summary,
+                    *roots.values(),
+                    now - self.history.retention_days * 86400,
+                ),
+            )
+            if not self.history.include_summary:
+                db.execute(
+                    f"UPDATE last_attention SET summary=NULL WHERE root IN ({scope})",
+                    tuple(roots.values()),
+                )
+            for (project, sid), reason in observed.items():
+                if project not in roots:
+                    continue
+                key = (roots[project], sid)
+                if reason:
+                    db.execute(
+                        """INSERT INTO last_attention(root,session,created,kind,summary,blocked)
+                        VALUES(?,?,?,'input',?,1) ON CONFLICT(root,session) DO UPDATE SET
+                        created=excluded.created,kind='input',summary=excluded.summary,blocked=1
+                        WHERE blocked=0""",
+                        (*key, now, reason[:160] if self.history.include_summary else None),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE last_attention SET blocked=0 WHERE root=? AND session=? AND blocked=1",
+                        key,
+                    )
+            rows = db.execute(
+                f"SELECT * FROM last_attention WHERE root IN ({scope}) ORDER BY created DESC",
+                tuple(roots.values()),
+            )
+            return {
+                (Path(row["root"]).name, row["session"]): {
+                    "at": timestamp(row["created"]),
+                    "seconds_ago": max(0, int(now - row["created"])),
+                    "kind": row["kind"],
+                    "summary": row["summary"],
+                }
+                for row in rows
+            }
 
     def owner(self, sid: str) -> tuple[str, Path]:
         if self.backend.direct.owns(sid):
@@ -129,6 +227,7 @@ class Decisions:
                 (uid, str(root), sid, time.time(), request, token),
             )
         # Commit first. A notifier failure must never lose the question.
+        self.record(root.name, sid, "decision", question)
         notification = "not_configured"
         if self.notifications and self.notifications.manual:
             title = "Needed at the computer" if needs_local_presence else "Decision needed"

@@ -6,6 +6,7 @@ import re
 import signal
 import subprocess
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -89,6 +90,8 @@ class Job:
     replies: deque[dict] = field(default_factory=lambda: deque(maxlen=5))
     process: subprocess.Popen[bytes] | None = None
     error: str | None = None
+    one_shot: bool = False
+    finished_at: float | None = None
 
     def summary(self) -> dict:
         row = {
@@ -100,7 +103,10 @@ class Job:
             "updated": self.updated,
             "directory": ".",
             "workspace": None,
-            "can_send": self.process is None and self.conversation is not None,
+            "one_shot": self.one_shot,
+            "can_send": not self.one_shot
+            and self.process is None
+            and self.conversation is not None,
             "can_interrupt": self.process is not None,
             "has_screen": False,
         }
@@ -132,14 +138,31 @@ class Direct:
         self.jobs: dict[str, Job] = {}
         self.lock = threading.Lock()
         self.closed = False
+        self.one_shot_minutes = 60
+        self.idle_minutes: int | None = None
+
+    def _expire(self) -> None:
+        """Drop only finished in-memory handles. Call with the job lock held."""
+        now = time.monotonic()
+        for sid, job in list(self.jobs.items()):
+            minutes = self.one_shot_minutes if job.one_shot else self.idle_minutes
+            if (
+                minutes
+                and job.process is None
+                and job.finished_at is not None
+                and now - job.finished_at >= 60 * minutes
+            ):
+                del self.jobs[sid]
 
     def _find(self, session_id: str) -> Job:
+        self._expire()
         if session_id not in self.jobs:
             raise ValueError("No session with this ID in the current Agent Remote MCP process.")
         return self.jobs[session_id]
 
     def list_sessions(self, previews: bool) -> list[dict]:
         with self.lock:
+            self._expire()
             rows = []
             for job in sorted(self.jobs.values(), key=lambda j: j.updated, reverse=True):
                 row = job.summary()
@@ -185,6 +208,7 @@ class Direct:
         except OSError:
             raise ValueError(f"Cannot start {job.agent}. Check the CLI and project.") from None
         job.process = process
+        job.finished_at = None
         job.state = "working"
         job.error = None
         job.updated = timestamp()
@@ -207,6 +231,7 @@ class Direct:
             if job.process is not process:
                 return
             job.process = None
+            job.finished_at = time.monotonic()
             job.updated = timestamp()
             if code or response is None:
                 job.state = "failed"
@@ -223,11 +248,12 @@ class Direct:
                 )
                 job.state = "idle"
 
-    def spawn(self, root: Path, agent: Agent, task: str) -> dict:
+    def spawn(self, root: Path, agent: Agent, task: str, *, one_shot: bool = False) -> dict:
         with self.lock:
             if self.closed:
                 raise ValueError("The server is shutting down.")
-            job = Job(agent, root, " ".join(task.split())[:80])
+            self._expire()
+            job = Job(agent, root, " ".join(task.split())[:80], one_shot=one_shot)
             self._start(job, task)
             self.jobs[job.id] = job
             return {**job.summary(), "launch_id": job.id}
@@ -237,6 +263,8 @@ class Direct:
             job = self._find(session_id)
             if job.process:
                 raise ValueError("This agent is still working. Wait or interrupt its current turn.")
+            if job.one_shot:
+                raise ValueError("A one-shot agent cannot be resumed. Read its report instead.")
             if not job.conversation:
                 raise ValueError("No completed turn to resume. Start a new session.")
             self._start(job, text)
@@ -249,6 +277,7 @@ class Direct:
                 raise ValueError("This agent has no running turn.")
             stop(job.process)
             job.process = None
+            job.finished_at = time.monotonic()
             job.state = "interrupted"
             job.updated = timestamp()
             return {"session_id": job.id, "interrupt_requested": True}
@@ -263,10 +292,12 @@ class Direct:
 
     def owns(self, session_id: str) -> bool:
         with self.lock:
+            self._expire()
             return session_id in self.jobs
 
     def identities(self) -> tuple[set[int], set[tuple[Agent, str]]]:
         with self.lock:
+            self._expire()
             return (
                 {job.process.pid for job in self.jobs.values() if job.process},
                 {(job.agent, job.conversation) for job in self.jobs.values() if job.conversation},

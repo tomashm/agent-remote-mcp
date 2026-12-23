@@ -52,6 +52,21 @@ Use the server's port. For plain local `serve`, omit `--allow-control`. The CLI 
 
 The server logs the time and command outcome to stderr. A successful result means the command exited with status zero. It cannot confirm device delivery or grant approval. The timeout is ten seconds.
 
+## Find the source of an alert
+
+Ask “Who just notified me and what did they need?” With control access, `what_needs_me` returns the latest event for up to five sessions in `recent_attention`, newest first. These events can include resolved items. Check `items` for outstanding work. `list_sessions` and `read_session` include `last_attention` with a UTC timestamp, `seconds_ago`, event kind and a short summary.
+
+Pass the exact `session_id` to `notify_user` when available. The local `agent-remote notify` command detects its session like `decide` or accepts `--session-id`. Alerts without a session do not get attributed to an agent. Decision questions, detected input requests, delivery problems and completion alerts also update the record. Repeated checks of one open prompt keep the original timestamp.
+
+The server keeps one event per project root and session in its private decision database. A summary can include up to 160 characters from a question or notification. To change the defaults, create `~/.config/agent-remote-mcp/attention.toml` with permissions `600` and restart the server.
+
+```toml
+retention_days = 7
+include_summary = true
+```
+
+Use `include_summary = false` for timing and kind only, or `retention_days = 0` to disable this history. Expired entries in selected projects are removed when history is read. This setting leaves decision records and alert delivery unchanged.
+
 ## Attention alerts
 
 Set `notify_on_attention = true` above the first `[[notifiers]]` in the private file. Enable `allow_manual` on one command. This setting defaults to false. The command receives a generic reminder to check the [briefing](decisions.md), without project names, screen text or message contents. Decision requests still send their own question immediately.

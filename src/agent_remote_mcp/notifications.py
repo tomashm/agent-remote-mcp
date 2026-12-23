@@ -156,7 +156,9 @@ class Watch:
     misses: int = 0
 
     def observe(self, details: dict) -> None:
-        if details["state"] == "working" and details.get("delivery") in (None, "delivered", "read"):
+        if details.get("one_shot") or (
+            details["state"] == "working" and details.get("delivery") in (None, "delivered", "read")
+        ):
             self.working = True
 
 
@@ -170,6 +172,7 @@ class Notifications:
         self.watches: dict[tuple[str, str | None], Watch] = {}
         self.needs_input: set[str] = set()
         self.attention_check: Callable[[], None] | None = None
+        self.record: Callable[[str, str, str, str], None] | None = None
         self.next_check = 0.0
         self.lock = threading.Lock()
         self.stopped = threading.Event()
@@ -269,6 +272,8 @@ class Notifications:
 
     def deliver(self, details: dict) -> None:
         title, message = alert(details)
+        if self.record and details.get("project"):
+            self.record(details["project"], details["id"], "notification", message)
         for destination in self.config.notifiers:
             if self.stopped.is_set():
                 return

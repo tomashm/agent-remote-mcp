@@ -36,6 +36,14 @@ Set `computer_use = false` to remove the tool and its guidance, or `prefer_claud
 
 Set `guide_agents = true` to append [decision inbox](decisions.md) instructions to new tasks started by a loopback HTTP server. Install `agent-remote` on the agents' path. The hint includes the correct port and access mode without credentials. Existing sessions, stdio and VPN listeners can use the [agent instruction template](decisions.md#agent-instructions).
 
+## One-shot helpers
+
+For a single task, set `one_shot=true` in `spawn_agent`. The server runs one native CLI turn, even when cmux or Herdr is selected. It opens no terminal and the process exits after producing the report. Check that the task's integrations work in background mode. Use an interactive session if the helper needs a terminal.
+
+Use `wait_for_session` or `read_session` with the launch ID for the final report. A finished one-shot agent cannot receive more messages. Its report is available for 60 minutes or until the server stops. To change this, set `one_shot_minutes` in the private `helpers.toml`. Optionally set `idle_minutes` to expire other finished background sessions too. Both accept 1 to 10080 minutes. Ordinary sessions have no expiry by default.
+
+The server drops expired handles from memory on the next access. It never closes interactive tabs, deletes CLI transcripts or interrupts work based on age.
+
 ## Permission checks
 
 Use `skip_permissions = true` only in an isolated environment. Every control client can start agents with these permissions. [Claude Code](https://code.claude.com/docs/en/cli-reference) and [agy](https://antigravity.google/docs/cli/headless/) receive `--dangerously-skip-permissions`. [Codex](https://developers.openai.com/codex/cli/reference/) receives `--dangerously-bypass-approvals-and-sandbox`, which also disables sandboxing. Remove any conflicting `--sandbox` setting first.

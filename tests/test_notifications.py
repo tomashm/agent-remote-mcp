@@ -280,7 +280,7 @@ class NotificationMCPTests(unittest.IsolatedAsyncioTestCase):
         server = build_server(backend, notifications=service)
         tools = {tool.name: tool for tool in await server.list_tools()}
         manual = tools["notify_user"]
-        self.assertEqual(set(manual.inputSchema["properties"]), {"message", "title"})
+        self.assertEqual(set(manual.inputSchema["properties"]), {"message", "title", "session_id"})
         self.assertEqual(manual.annotations, tools["notify_when_done"].annotations)
         with (
             patch("agent_remote_mcp.notifications.send") as send,

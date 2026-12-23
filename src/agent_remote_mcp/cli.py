@@ -108,8 +108,18 @@ def local_tool(port: int, access: Access, name: str, arguments: dict) -> dict:
     raise ValueError(f"{name} failed. Check the arguments and local server configuration.")
 
 
-def notify(port: int, access: Access, title: str, message: str) -> None:
-    result = local_tool(port, access, "notify_user", {"title": title, "message": message})
+def notify(
+    port: int, access: Access, title: str, message: str, session_id: str | None = None
+) -> None:
+    data = {"title": title, "message": message}
+    if session_id:
+        data["session_id"] = session_id
+    else:
+        try:
+            data["session_id"] = local_session()
+        except ValueError:
+            pass
+    result = local_tool(port, access, "notify_user", data)
     if result.get("command_completed") is True:
         return
     raise ValueError("Notification failed. Check the message, allow_manual and the server log.")
@@ -208,6 +218,7 @@ def main() -> None:
     key.add_argument("--rotate", action="store_true", help="Revoke this key and print a new one.")
     alert = commands.add_parser("notify", help="Send an immediate alert from stdin via local MCP")
     alert.add_argument("--title", default=SERVER_NAME)
+    alert.add_argument("--session-id", help="Associate an alert with this exact session.")
     decision = commands.add_parser(
         "decide", help="Ask for a decision from JSON on stdin and wait for the answer"
     )
@@ -302,7 +313,7 @@ def main() -> None:
             message = sys.stdin.read(1002).removesuffix("\n")
             if not message.strip() or len(message) > 1000:
                 parser.error("Provide 1 to 1000 characters on stdin.")
-            notify(args.port, mode, args.title, message)
+            notify(args.port, mode, args.title, message, args.session_id)
             print("Notification command completed.")
             return
         if args.command == "oauth-clients":

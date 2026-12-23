@@ -81,6 +81,93 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
         self.server = build_server(self.hub, notifications=alerts, decision_cli=CLI)
         return alerts
 
+    async def test_notification_history_is_scoped_persistent_and_independent_of_open_items(self):
+        self.enable_alerts()
+        with patch("agent_remote_mcp.notifications.send") as send:
+            with self.assertRaises(ToolError):
+                await self.call("notify_user", session_id="missing", message="Test")
+            send.assert_not_called()
+            await self.call(
+                "notify_user", session_id="cmux:surface", message="Review\n  the output"
+            )
+            send.assert_called_once()
+        self.server = build_server(self.hub)
+        info = (await self.call("list_sessions"))["sessions"][0]
+        entry = info["last_attention"]
+        self.assertEqual((entry["kind"], entry["summary"]), ("notification", "Review the output"))
+        self.assertTrue(entry["at"])
+        self.assertGreaterEqual(entry["seconds_ago"], 0)
+        self.assertEqual(
+            (await self.call("read_session", session_id=self.sid))["last_attention"]["at"],
+            entry["at"],
+        )
+        self.server = build_server(self.hub, read_only=True)
+        self.assertNotIn("Review the output", json.dumps(await self.call("list_sessions")))
+        self.server = build_server(self.hub)
+        self.live.clear()
+        voice = await self.call("what_needs_me")
+        self.assertEqual(voice["count"], 0)
+        self.assertEqual(voice["recent_attention"][0]["session_id"], self.sid)
+        other = self.root / "other" / self.root.name
+        other.mkdir(parents=True)
+        self.hub.roots[self.root.name] = other
+        self.assertFalse((await self.call("what_needs_me"))["recent_attention"])
+
+    async def test_attention_age_and_privacy_settings(self):
+        history = Decisions(self.hub, None)
+        key = (self.root.name, self.sid)
+        with patch("agent_remote_mcp.decisions.time.time", return_value=100):
+            history.recent({key: "Choice needed"})
+        with patch("agent_remote_mcp.decisions.time.time", return_value=135):
+            self.assertEqual(history.recent({key: "Choice needed"})[key]["seconds_ago"], 35)
+            history.recent({key: None})
+            self.assertEqual(history.recent({key: "New question"})[key]["seconds_ago"], 0)
+        self.assertFalse(history.recent({}))
+
+    async def test_unconfirmed_delivery_alert_keeps_its_original_time(self):
+        result = await self.call("send_message", session_id=self.sid, text="Test")
+        with database() as db:
+            db.execute(
+                "INSERT INTO attention_alerts VALUES(?,?,?)",
+                (str(self.root), result["follow_up_id"], 100),
+            )
+        with patch("agent_remote_mcp.decisions.time.time", return_value=160):
+            (entry,) = (await self.call("what_needs_me"))["recent_attention"]
+        self.assertEqual((entry["kind"], entry["seconds_ago"]), ("delivery", 60))
+        self.assertEqual(entry["session_id"], self.sid)
+
+    async def test_private_summary_and_history_can_be_disabled(self):
+        key = (self.root.name, self.sid)
+        settings = self.config / "attention.toml"
+        settings.write_text("include_summary=false")
+        settings.chmod(0o600)
+        history = Decisions(self.hub, None)
+        history.record(*key, "notification", "Private text")
+        self.assertIsNone(history.recent({})[key]["summary"])
+        settings.write_text("retention_days=0")
+        self.assertFalse(Decisions(self.hub, None).recent({}))
+        self.assertFalse(history.recent({}))
+
+    async def test_decision_and_completion_update_the_same_agent(self):
+        service = self.enable_alerts()
+        with patch("agent_remote_mcp.notifications.send"):
+            await self.call(
+                "request_decision", session_id=self.sid, question="Which output?", options=[]
+            )
+            row = (await self.call("list_sessions"))["sessions"][0]["last_attention"]
+            self.assertEqual((row["kind"], row["summary"]), ("decision", "Which output?"))
+            service.deliver(
+                {
+                    "project": "example",
+                    "id": self.sid,
+                    "title": "Demo",
+                    "state": "idle",
+                    "replies": [{"text": "Report ready"}],
+                }
+            )
+            recent = (await self.call("what_needs_me"))["recent_attention"]
+            self.assertEqual([r["summary"] for r in recent], ["Report ready"])
+
     async def test_voice_briefing_priority_privacy_and_partial_scan(self):
         self.screen.return_value = MENU
         self.external.return_value = self.live, ["Incomplete scan"]

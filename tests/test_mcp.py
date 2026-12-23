@@ -49,6 +49,39 @@ DECISIONS = {
 
 
 class InteractiveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_one_shot_runs_without_a_workspace_and_waits_for_an_existing_report(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, install_stubs(root)))
+        config = root / ".config/agent-remote-mcp/helpers.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("one_shot_minutes=10\nidle_minutes=90")
+        config.chmod(0o600)
+        for adapter in ("cmux", "herdr"):
+            hub = Sessions({root.name: root}, adapter)
+            self.addCleanup(hub.direct.close)
+            server = build_server(hub)
+            self.assertEqual(hub.direct.one_shot_minutes, 10)
+            self.assertEqual(hub.direct.idle_minutes, 90)
+            with patch.object(hub, "spawn") as interactive:
+                launched = await server.call_tool(
+                    "spawn_agent",
+                    {"one_shot": True, "agent": "codex", "project": root.name, "task": "report"},
+                )
+                assert isinstance(launched, tuple) and isinstance(launched[1], dict)
+                sid = launched[1]["launch_id"]
+                interactive.assert_not_called()
+                for _ in range(100):
+                    if hub.direct.read(sid, 1, False, None)["state"] == "idle":
+                        break
+                    await asyncio.sleep(0.02)
+                result = await server.call_tool(
+                    "wait_for_session", {"session_id": sid, "timeout_seconds": 1}
+                )
+                assert isinstance(result, tuple) and isinstance(result[1], dict)
+                self.assertFalse(result[1]["timed_out"])
+                self.assertEqual(result[1]["replies"][0]["text"], "first report")
+                self.assertFalse(result[1]["can_send"])
+
     async def test_private_fallback_policy_and_partial_launch_result(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, {"HOME": str(home)}))
@@ -503,7 +536,8 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(annotations.destructiveHint, False)
                 self.assertIs(annotations.readOnlyHint, False)
             self.assertEqual(
-                set(tools["spawn_agent"].inputSchema["properties"]), {"project", "agent", "task"}
+                set(tools["spawn_agent"].inputSchema["properties"]),
+                {"project", "agent", "task", "one_shot"},
             )
             config.write_text("[claude]\nskip_permissions = false")
             for agent in expected:

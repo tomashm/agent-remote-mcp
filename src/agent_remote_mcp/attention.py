@@ -267,10 +267,13 @@ class Attention:
                 item["next"] = "resume_decision"
             items.append(item)
         pending = {(q["project"], q["session_id"]) for q in questions if q["status"] == "open"}
+        observed = {}
         for session, root in live.values():
             if (root.name, session.id) in pending:
                 continue
-            if reason := blocker(session, root):
+            reason = blocker(session, root)
+            observed[(root.name, session.id)] = reason.get("question") or reason.get("waiting_for")
+            if reason:
                 items.append(
                     {
                         "kind": "input",
@@ -285,7 +288,19 @@ class Attention:
             entry = live.get(item["session_id"])
             if entry and entry[1].name == item["project"]:
                 item["title"] = entry[0].title[:100]
-        return {"items": items, "count": len(items), "warnings": warnings}
+        recent = []
+        for (project, sid), event in self.inbox.recent(observed).items():
+            entry = live.get(sid)
+            title = entry[0].title[:100] if entry and entry[1].name == project else None
+            recent.append({"project": project, "session_id": sid, "title": title, **event})
+            if len(recent) == 5:
+                break
+        return {
+            "items": items,
+            "count": len(items),
+            "warnings": warnings,
+            "recent_attention": recent,
+        }
 
     def check(self) -> None:
         """Batch persistent blockers. Reserve each alert before calling the local command."""
@@ -324,6 +339,25 @@ class Attention:
                 ).rowcount
             ]
         if fresh:
+            for item in snapshot["items"]:
+                if (
+                    item.get("session_id")
+                    and (str(self.backend.roots[item["project"]]), item.get("id")) in fresh
+                ):
+                    if item["kind"] == "message":
+                        self.inbox.record(
+                            item["project"],
+                            item["session_id"],
+                            "delivery",
+                            "Message delivery " + item["status"],
+                        )
+                    elif item.get("status") == "failed":
+                        self.inbox.record(
+                            item["project"],
+                            item["session_id"],
+                            "delivery",
+                            item["failure"] or "Answer overdue",
+                        )
             try:
                 alerts.notify_user(
                     "An agent needs input or delivery is unconfirmed. Ask what needs attention.",

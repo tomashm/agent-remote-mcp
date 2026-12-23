@@ -16,6 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from . import composer
 from .backend import (
     AGENTS,
     Agent,
@@ -360,6 +361,38 @@ def target(session: Live) -> str:
     return session.terminal.target
 
 
+def foreground(session: Live) -> bool:
+    terminal = session.terminal
+    if not terminal or not session.pid or terminal.recovered:
+        return False
+    if terminal.tty or session.agent != "codex" or not terminal.workspace_id:
+        return foreground_pid(terminal.tty, session.agent) == session.pid
+    # A workspace initial command can sit under login without cmux shell integration.
+    # Only trust the exact registered process in the foreground group of its own tty.
+    try:
+        row = run(
+            "ps",
+            "-ww",
+            "-p",
+            str(session.pid),
+            "-o",
+            "pid=,ppid=,pgid=,tpgid=,uid=,stat=,tty=,comm=",
+        )
+        pid, parent, group, active, owner, status, tty, command = row.strip().split(None, 7)
+        return bool(
+            pid == str(session.pid)
+            and group == active
+            and group in (pid, parent)
+            and owner == str(os.getuid())
+            and status[0] not in "TZ"
+            and re.fullmatch(r"tty[\w.-]+|pts/\d+", tty)
+            and Path(command).name == "codex"
+            and (group == pid or run("ps", "-p", parent, "-o", "comm=").strip() == "/usr/bin/login")
+        )
+    except (ValueError, OSError):
+        return False
+
+
 def input_state(session: Live) -> dict:
     info = rpc("surface.input_state", surface_id=target(session))
     if not info.get("terminal") or info.get("surface_id") != target(session):
@@ -367,6 +400,17 @@ def input_state(session: Live) -> dict:
     if session.terminal and session.terminal.recovered:
         # Until the hooks register the replacement process, never send keystrokes.
         return {**info, "agent": False}
+    if (
+        session.agent == "codex"
+        and session.terminal
+        and (session.terminal.tty or session.terminal.workspace_id)
+        and info.get("agent")
+        and info.get("state") in ("draft", "unknown")
+        and not dialog(info)
+        and info.get("workspace_id")
+        and composer.read(target(session), info["workspace_id"]) == ""
+    ):
+        return {**info, "state": "empty", "_placeholder": True, "blocks_typing": False}
     return info
 
 
@@ -453,6 +497,11 @@ def screen(session: Live) -> str:
     empty = prompt_empty(session, info, viewport)
     if not empty and not info.get("waiting_on_human") and info.get("lifecycle") != "needsInput":
         raise ValueError("There may be a draft in this terminal. Read replies without the screen.")
+    if session.agent == "codex" and any(
+        "Command Center" in line.partition("│")[0] and "│" in line
+        for line in viewport.splitlines()[-4:]
+    ):
+        viewport = "\n".join(line.partition("│")[2] for line in viewport.splitlines())
     return "\n".join(viewport.splitlines()[-24:])[-4000:]
 
 
@@ -470,6 +519,81 @@ def sync_name(surface: str, workspace: str, title: str) -> None:
             if tabs == [surface]:
                 rpc("workspace.rename", workspace_id=workspace, title=title)
             return
+
+
+def submit_codex(session: Live, info: dict, text: str, message_id: str | None = None) -> bool:
+    """Paste once. Never submit or erase text that cannot be attributed to this operation."""
+    surface = target(session)
+    workspace = info.get("workspace_id")
+    terminal = session.terminal
+    if (
+        not terminal
+        or not (terminal.tty or terminal.workspace_id)
+        or not workspace
+        or not session.pid
+        or (terminal.workspace_id and terminal.workspace_id != workspace)
+        or not info.get("agent")
+        or dialog(info)
+        or info.get("state") != "empty"
+        or info.get("blocks_typing")
+        or terminal.own
+        or terminal.recovered
+    ):
+        raise ValueError("Cannot verify an empty Codex prompt.")
+
+    def matches(value: str, *, cleanup: bool = False) -> bool:
+        active = next((s for s in discover() if target(s) == surface), None)
+        if (
+            not active
+            or not active.can_send
+            or (active.state != "idle" and not (cleanup and active.state == "working"))
+            or not active.terminal
+            or active.terminal.recovered
+            or (active.id, active.pid, active.cwd) != (session.id, session.pid, session.cwd)
+        ):
+            return False
+        current = rpc("surface.input_state", surface_id=surface)
+        return bool(
+            current.get("terminal")
+            and current.get("surface_id") == surface
+            and current.get("workspace_id") == workspace
+            and current.get("agent")
+            and not dialog(current)
+            and foreground(session)
+            and composer.read(surface, workspace) == value
+        )
+
+    def queued() -> bool:
+        return message_id is None or outgoing(session, message_id)["state"] == "queued"
+
+    if not queued():
+        return False
+    if not matches(""):
+        raise ValueError("Cannot verify an empty Codex prompt.")
+    # Only override cmux's draft classification for a freshly verified faint placeholder.
+    override = ("--force",) if info.get("_placeholder") else ()
+    run("cmux", "send", "--surface", surface, "--paste", *override, "--", text)
+    try:
+        time.sleep(0.35)
+        if not queued():
+            return False
+        if not matches(text):
+            raise ValueError("Could not verify the pasted text. Enter withheld.")
+        if not queued():
+            return False
+        run("cmux", "send-key", "--surface", surface, "enter")
+        time.sleep(0.35)
+    finally:
+        # The inbox hook can collect the message between paste and Enter. An Enter
+        # can also be swallowed by the TUI. Only clean up our own intact single line.
+        if matches(text, cleanup=True):
+            run("cmux", "send-key", "--surface", surface, "ctrl+u")
+            time.sleep(0.15)
+            if not matches("", cleanup=True):
+                raise ValueError("Could not confirm prompt cleanup. Check the terminal.")
+            if message_id is None or queued():
+                raise ValueError("Unsubmitted text was cleared. Check the session.")
+    return True
 
 
 def slash_command(session: Live, text: str) -> str | None:
@@ -500,15 +624,26 @@ def slash_command(session: Live, text: str) -> str | None:
         raise ValueError("Slash commands require an empty prompt.")
 
     # Paste keeps backslash escapes literal. Only press Enter on our own draft.
-    run("cmux", "send", "--surface", surface, "--paste", "--", text)
-    time.sleep(0.25)
-    _, info = check_target(pid)
-    draft = visible_prompt(session.agent, run("cmux", "read-screen", "--surface", surface))
-    known_draft = info.get("state") == "draft" and info.get("draft_length", len(text)) == len(text)
-    untracked = session.agent == "agy" and info.get("state") == "unknown"
-    if draft != text or not (known_draft or untracked):
-        raise ValueError("Command pasted but Enter withheld. Check the terminal before retrying.")
-    run("cmux", "send-key", "--surface", surface, "enter")
+    if (
+        session.agent == "codex"
+        and session.terminal
+        and (session.terminal.tty or session.terminal.workspace_id)
+    ):
+        submit_codex(session, info, text)
+    else:
+        run("cmux", "send", "--surface", surface, "--paste", "--", text)
+        time.sleep(0.25)
+        _, info = check_target(pid)
+        draft = visible_prompt(session.agent, run("cmux", "read-screen", "--surface", surface))
+        known_draft = info.get("state") == "draft" and info.get("draft_length", len(text)) == len(
+            text
+        )
+        untracked = session.agent == "agy" and info.get("state") == "unknown"
+        if draft != text or not (known_draft or untracked):
+            raise ValueError(
+                "Command pasted but Enter withheld. Check the terminal before retrying."
+            )
+        run("cmux", "send-key", "--surface", surface, "enter")
     if text.startswith("/rename "):
         # Enter has already been sent. A title update must never replay the command.
         try:
@@ -575,7 +710,7 @@ def wake(session: Live, message_id: str) -> str:
             or not current.pid
             or current.state != "idle"
             or not current.can_send
-            or foreground_pid(current.terminal.tty, current.agent) != current.pid
+            or not foreground(current)
         ):
             raise ValueError("Cannot verify the idle agent.")
         info = input_state(current)
@@ -588,6 +723,13 @@ def wake(session: Live, message_id: str) -> str:
         return "A draft or blocked prompt prevents a safe wake-up."
     if choice_visible(run("cmux", "read-screen", "--surface", surface)):
         return "A terminal selection needs attention."
+    if (
+        session.agent == "codex"
+        and session.terminal
+        and (session.terminal.tty or session.terminal.workspace_id)
+    ):
+        submitted = submit_codex(session, info, nudge, message_id)
+        return "Wake-up sent. Pickup is still pending." if submitted else ""
     if outgoing(session, message_id)["state"] != "queued":
         return ""
     run("cmux", "send", "--surface", surface, "--paste", "--", nudge)

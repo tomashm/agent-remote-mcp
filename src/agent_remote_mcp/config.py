@@ -6,7 +6,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from pydantic import BaseModel, RootModel, StrictBool
+from pydantic import BaseModel, Field, RootModel, StrictBool
 
 from .backend import Agent
 
@@ -31,6 +31,8 @@ class Helpers(BaseModel, extra="forbid"):
     computer_use: StrictBool = True
     prefer_claude_chrome: StrictBool = True
     guide_agents: StrictBool = False
+    one_shot_minutes: int = Field(default=60, ge=1, le=10080, strict=True)
+    idle_minutes: int | None = Field(default=None, ge=1, le=10080, strict=True)
 
     def instructions(self) -> str:
         guide = (

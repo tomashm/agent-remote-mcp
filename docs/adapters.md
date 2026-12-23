@@ -47,6 +47,8 @@ You can run `--adapter cmux` from a regular terminal or a launchd job. The serve
 
 cmux queues the message once in the recipient's inbox. It can use `agent-msg` for Claude. The server checks the receipt against both surfaces and the message ID. If an idle foreground agent has not picked up the message, the server can paste a short wake-up. Before pressing Enter it rechecks the agent, prompt and queue. A draft, a dialog or an incomplete paste stops the wake-up. Delivery depends on [the receiving agent's hooks](hooks.md).
 
+For Codex, the adapter checks the cursor and faint placeholder on the active terminal grid, even with Command Center open. It overrides a false draft warning only after a fresh check of the same agent, foreground process and empty field. An ordinary draft containing the placeholder words stays protected. If the agent picks up a message during paste or Enter leaves the pasted line behind, the adapter clears only its exact, unchanged text in the verified field. It leaves ambiguous or edited input alone. This applies to MCP deliveries. The standalone cmux CLI keeps its own draft check.
+
 If cmux loses track of a restored agent, the server checks the foreground process before allowing screen reads and inbox messages. The agent may read a queued message on its next turn. Slash commands, wake-up keystrokes and terminal interrupts require live cmux tracking.
 
 Sending [`/rename Demo`](tools.md#slash-commands) through MCP also renames the cmux tab. The server renames the workspace only if it created that workspace and the target is its only tab. It remembers workspace IDs in `~/.cache/agent-remote-mcp/cmux-workspaces/` across restarts.

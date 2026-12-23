@@ -1,9 +1,12 @@
 """Immediate and completion alerts with destinations chosen by the local operator."""
 
 import json
+import sqlite3
 import subprocess
 import sys
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
@@ -56,6 +59,7 @@ type Destination = Annotated[Command | Pushover | Ntfy | Webhook, Field(discrimi
 class Config(BaseModel, extra="forbid"):
     enabled: bool = True
     notify_on_input: bool = False
+    notify_on_attention: StrictBool = False
     notifiers: list[Destination] = Field(min_length=1)
 
     @field_validator("notifiers")
@@ -165,6 +169,8 @@ class Notifications:
         )
         self.watches: dict[tuple[str, str | None], Watch] = {}
         self.needs_input: set[str] = set()
+        self.attention_check: Callable[[], None] | None = None
+        self.next_check = 0.0
         self.lock = threading.Lock()
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -202,7 +208,7 @@ class Notifications:
         while not self.stopped.wait(3):
             try:
                 self.check()
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
                 print("Notification check failed. Will retry.", file=sys.stderr)
 
     def close(self) -> None:
@@ -253,6 +259,13 @@ class Notifications:
             if warnings:
                 current |= self.needs_input - {s["id"] for s in sessions}
             self.needs_input = current
+        if (
+            self.attention_check
+            and not self.stopped.is_set()
+            and time.monotonic() >= self.next_check
+        ):
+            self.next_check = time.monotonic() + 30
+            self.attention_check()
 
     def deliver(self, details: dict) -> None:
         title, message = alert(details)

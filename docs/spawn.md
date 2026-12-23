@@ -22,14 +22,19 @@ Keep secrets out of arguments. The initial task for an interactive cmux session 
 
 The server instructs control clients to try ordinary delivery first, then safe input through the selected terminal adapter if available. No tmux installation is required. If the user is away and the session is still stuck, an authorized assistant can use a helper with computer use. For browser work the default preference is Claude with Chrome integration when available. The assistant must preserve drafts, approvals and local authentication.
 
-To change these instructions, create `~/.config/agent-remote-mcp/helpers.toml` with permissions `600` and restart the server. Both options default to true.
+Create `~/.config/agent-remote-mcp/helpers.toml` with permissions `600` and restart the server to change these defaults.
 
 ```toml
 computer_use = true
 prefer_claude_chrome = true
+guide_agents = false
 ```
 
-Set `computer_use = false` to omit the helper suggestion, or `prefer_claude_chrome = false` to leave the browser choice open. These settings only change guidance. They grant no permissions, install no browser integration and start no agents automatically.
+With your authorization, `ask_helper(session_id, helper_session_id)` sends a diagnostic request to another idle agent in the same project. Verify that the helper has screen access first. For an ordinary numbered menu, supply the exact `question` and your chosen label as `choice` from `what_needs_me`. The server rechecks the menu and instructs the helper to verify it again before acting. A receipt tracks the request to the helper. Check the original session to confirm the result.
+
+Set `computer_use = false` to remove the tool and its guidance, or `prefer_claude_chrome = false` to leave the browser choice open. These settings grant no permissions, install no browser integration and start no agents automatically.
+
+Set `guide_agents = true` to append [decision inbox](decisions.md) instructions to new tasks started by a loopback HTTP server. Install `agent-remote` on the agents' path. The hint includes the correct port and access mode without credentials. Existing sessions, stdio and VPN listeners can use the [agent instruction template](decisions.md#agent-instructions).
 
 ## Permission checks
 
@@ -37,7 +42,7 @@ Use `skip_permissions = true` only in an isolated environment. Every control cli
 
 ## MCP approval prompts
 
-By default, `send_message`, `spawn_agent` and `interrupt_session` advertise `destructiveHint: true`. The server sets this hint to `false` only when all three agent types skip permission checks through `skip_permissions = true` or the equivalent flags above, including `--yolo` for Codex.
+By default, `send_message`, `spawn_agent`, `interrupt_session`, `answer_decision`, `follow_up` and `ask_helper` advertise `destructiveHint: true`. The server sets this hint to `false` only when all three agent types skip permission checks through `skip_permissions = true` or the equivalent flags above, including `--yolo` for Codex.
 
 This affects every control client, including actions on existing sessions. These tools can still change files, incur costs or stop work. They keep `readOnlyHint: false`. After restarting, refresh the client's tools. The client decides when to ask for approval.
 

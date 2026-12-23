@@ -11,6 +11,7 @@ from . import cmux, codex, herdr, hooks, transcripts
 from .backend import (
     Adapter,
     Agent,
+    DeliveryUnconfirmed,
     Live,
     Startup,
     State,
@@ -263,7 +264,9 @@ class Sessions:
             )
         return result
 
-    def send(self, session_id: str, text: str) -> dict:
+    def send(self, session_id: str, text: str, *, idle_in: Path | None = None) -> dict:
+        if idle_in and (self.direct.owns(session_id) or text.startswith("/")):
+            raise ValueError("Expected an idle external agent.")
         # Match a CLI command token, leaving paths like /src/main.py as ordinary text.
         if re.match(r"^/[\w-][\w.:-]*(?=\s|$)", text):
             if not text.isprintable():
@@ -272,17 +275,42 @@ class Sessions:
                 return self._slash_command(session_id, text.rstrip())
         if self.direct.owns(session_id):
             return self.direct.send(session_id, text)
-        session, _ = self.resolve(session_id)
+        session, root = self.resolve(session_id)
+        if idle_in and (root != idle_in or describe(session, root)["state"] != "idle"):
+            raise ValueError("The selected agent must be idle in the same project.")
         if not session.can_send:
             raise ValueError(
                 "Not delivered. This session cannot accept a message. Check its state and terminal adapter."
             )
-        if session.loaded:
-            return codex.message(session, text)
-        if session.terminal and session.terminal.adapter == "cmux":
-            with self._command_lock:
-                return cmux.message(session, text)
-        return herdr.message(session, text)
+        try:
+            if session.loaded:
+                result = codex.message(session, text)
+            elif session.terminal and session.terminal.adapter == "cmux":
+                with self._command_lock:
+                    result = cmux.message(session, text)
+            else:
+                result = herdr.message(session, text)
+        except DeliveryUnconfirmed as exc:
+            result = {"session_id": session.id, "delivery": "unknown", "delivery_note": str(exc)}
+        return {
+            **result,
+            "_root": root,
+            "_target": session.terminal.target if session.terminal else None,
+        }
+
+    def retry_wake(self, session_id: str, root: Path, target: str, original: str) -> dict:
+        with self._command_lock:
+            session, owner = self.resolve(session_id)
+            if (
+                owner != root
+                or not session.terminal
+                or session.terminal.adapter != "cmux"
+                or session.terminal.target != target
+                or not session.can_send
+            ):
+                raise ValueError("Cannot verify the original recipient. No input sent.")
+            # confirm checks the return address and only wakes a still-queued message.
+            return cmux.confirm(session, original)
 
     def _slash_command(self, session_id: str, text: str) -> dict:
         if self.direct.owns(session_id):

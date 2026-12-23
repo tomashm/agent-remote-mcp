@@ -37,6 +37,11 @@ def database() -> Generator[sqlite3.Connection]:
             id TEXT PRIMARY KEY, root TEXT NOT NULL, session TEXT NOT NULL, created REAL NOT NULL,
             request TEXT NOT NULL, token TEXT NOT NULL, notification TEXT NOT NULL,
             answer TEXT, answered REAL, delivered REAL, acknowledged REAL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS followups(
+            id TEXT PRIMARY KEY, root TEXT NOT NULL, created REAL NOT NULL, session TEXT,
+            target TEXT, original TEXT, status TEXT NOT NULL, workspace TEXT, waiting_for TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS attention_alerts(
+            root TEXT NOT NULL, item TEXT NOT NULL, sent REAL NOT NULL, PRIMARY KEY(root,item))""")
         yield db
 
 

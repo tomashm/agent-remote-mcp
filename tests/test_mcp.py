@@ -38,8 +38,14 @@ READ = {
     "git_status",
     "search_code",
 }
-WRITE = {"send_message", "spawn_agent", "interrupt_session"}
-DECISIONS = {"list_decisions", "request_decision", "answer_decision", "wait_for_decision"}
+WRITE = {"send_message", "spawn_agent", "interrupt_session", "follow_up", "ask_helper"}
+DECISIONS = {
+    "list_decisions",
+    "request_decision",
+    "answer_decision",
+    "wait_for_decision",
+    "what_needs_me",
+}
 
 
 class InteractiveTests(unittest.IsolatedAsyncioTestCase):
@@ -119,6 +125,7 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cmux_launch_id_works_across_tools(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"HOME": str(root)}))
         hub = Sessions({root.name: root}, "cmux")
         config = Config(notifiers=[Command(type="command", argv=["/bin/echo"])])
         notifications = Notifications(hub, config)
@@ -727,7 +734,8 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNotNone(tool.outputSchema)
                         assert tool.annotations is not None
                         self.assertIs(
-                            tool.annotations.readOnlyHint, tool.name in READ | {"list_decisions"}
+                            tool.annotations.readOnlyHint,
+                            tool.name in READ | {"list_decisions", "what_needs_me"},
                         )
                         self.assertIs(
                             tool.annotations.destructiveHint,

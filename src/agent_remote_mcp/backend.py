@@ -11,6 +11,11 @@ type Agent = Literal["claude", "codex", "agy"]
 type State = Literal["working", "idle", "needs_input", "unknown", "failed", "interrupted"]
 type Adapter = Literal["cmux", "herdr"]
 
+
+class DeliveryUnconfirmed(ValueError):
+    """The adapter may already have submitted the task."""
+
+
 AGENTS: dict[str, Agent] = {
     "claude": "claude",
     "claude code": "claude",

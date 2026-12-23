@@ -11,6 +11,7 @@ from secrets import token_hex
 from .backend import (
     AGENTS,
     Agent,
+    DeliveryUnconfirmed,
     Live,
     Startup,
     State,
@@ -255,7 +256,9 @@ def message(session: Live, text: str) -> dict:
     try:
         result = submit(pane, text, wait=session.state == "idle")
     except (OSError, ValueError, TypeError) as exc:
-        raise ValueError("Delivery unconfirmed. Check the Herdr pane before resending.") from exc
+        raise DeliveryUnconfirmed(
+            "Delivery unconfirmed. Check the Herdr pane before resending."
+        ) from exc
     agent = result.get("agent", {})
     if (
         session.state == "idle"
@@ -265,6 +268,7 @@ def message(session: Live, text: str) -> dict:
         return {
             "session_id": session.id,
             "delivery": "submitted",
+            "_activity": True,
             "delivery_note": "Herdr observed new activity. Check the next reply for confirmation.",
         }
     return {

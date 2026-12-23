@@ -34,7 +34,7 @@ Choose OAuth with automatic registration (DCR). Leave the client ID and secret b
 
 Enable the connector in a chat and ask “Which sessions need my input?”
 
-With control enabled, ask “What decisions are waiting?” The [decision inbox](docs/decisions.md) lets agents ask questions and receive your answers while a terminal menu or draft stays intact.
+With control enabled, ask “What needs me?” The [decision inbox](docs/decisions.md) brings together questions, blocked sessions and unconfirmed deliveries. Agents can receive your answers while a terminal menu or draft stays intact.
 
 ## Interactive sessions with cmux or Herdr
 

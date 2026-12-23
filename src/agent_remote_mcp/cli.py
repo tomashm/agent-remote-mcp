@@ -392,6 +392,12 @@ def main() -> None:
             oauth_hostname=args.oauth_hostname if args.command == "serve" else None,
             vpn_host=address if args.command == "serve" and args.vpn is not None else None,
             notifications=notifications,
+            decision_cli=(
+                f"agent-remote decide --port {args.port}"
+                + (" --allow-control" if mode is Access.CONTROL else "")
+                if args.command == "serve" and args.vpn is None and mode is not Access.READ
+                else None
+            ),
         )
         if args.command == "stdio":
             server.run(transport="stdio")

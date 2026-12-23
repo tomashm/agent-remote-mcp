@@ -19,6 +19,7 @@ from typing import Any
 from .backend import (
     AGENTS,
     Agent,
+    DeliveryUnconfirmed,
     Live,
     Startup,
     State,
@@ -690,8 +691,10 @@ def message(session: Live, text: str) -> dict:
                 raise ValueError
             message_id = receipt["id"]
     except (ValueError, OSError, AttributeError) as exc:
-        raise ValueError("Delivery unconfirmed. Check the session before sending again.") from exc
-    return confirm(session, message_id)
+        raise DeliveryUnconfirmed(
+            "Delivery unconfirmed. Check the session before sending again."
+        ) from exc
+    return {**confirm(session, message_id), "_original": message_id}
 
 
 def reply_time(created: object) -> str | None:

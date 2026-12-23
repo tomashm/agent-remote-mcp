@@ -52,6 +52,14 @@ Use the server's port. For plain local `serve`, omit `--allow-control`. The CLI 
 
 The server logs the time and command outcome to stderr. A successful result means the command exited with status zero. It cannot confirm device delivery or grant approval. The timeout is ten seconds.
 
+## Attention alerts
+
+Set `notify_on_attention = true` above the first `[[notifiers]]` in the private file. Enable `allow_manual` on one command. This setting defaults to false. The command receives a generic reminder to check the [briefing](decisions.md), without project names, screen text or message contents. Decision requests still send their own question immediately.
+
+The server checks about every 30 seconds. Two consecutive scans must see the same session waiting for input. Failed deliveries and overdue answers, sends or launches also trigger a reminder. The grace period for missing receipts is 60 seconds. New items share one alert per check. The server remembers alerts across restarts for up to seven days and retries a failed command on the next check.
+
+Keep `notify_on_input = false` for private reminders. If enabled, the existing session alerts with excerpts take priority for terminal input.
+
 ## Follow a session or message
 
 Use `notify_when_done` with the session ID or launch ID. If `send_message` returned a `message_id`, include it to follow that message. Herdr uses the session ID alone.

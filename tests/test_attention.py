@@ -1,0 +1,364 @@
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from mcp.server.fastmcp.exceptions import ToolError
+
+from agent_remote_mcp import cmux, herdr
+from agent_remote_mcp.backend import DeliveryUnconfirmed, Live, Startup, Terminal
+from agent_remote_mcp.decisions import Decisions, database
+from agent_remote_mcp.notifications import Command, Config, Notifications
+from agent_remote_mcp.server import build_server
+from agent_remote_mcp.sessions import Sessions
+
+MENU = "Private screen\n❯ 1. Text\n  2. JSON\nEnter to select · Esc to cancel"
+CLI = "agent-remote decide --port 8377 --allow-control"
+
+
+class AttentionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"HOME": str(home), "CMUX_SURFACE_ID": "source"}))
+        self.root = home / "example"
+        self.root.mkdir()
+        self.config = home / ".config/agent-remote-mcp"
+        self.config.mkdir(parents=True)
+        self.hub = Sessions({self.root.name: self.root}, "cmux")
+        self.agent = Live(
+            "codex",
+            "thread",
+            self.root,
+            "Example",
+            "idle",
+            pid=12,
+            terminal=Terminal("cmux", "surface", "work", True),
+        )
+        self.sid = self.agent.id
+        self.live = {self.sid: (self.agent, self.root)}
+        self.external = self.enterContext(
+            patch.object(self.hub, "external", return_value=(self.live, []))
+        )
+        self.enterContext(
+            patch.object(cmux, "input_state", return_value={"agent": True, "state": "empty"})
+        )
+        self.screen = self.enterContext(patch.object(cmux, "run", return_value="› "))
+        self.ticket = "a1234567-1000-4000-8000-000000000000"
+        self.sent = self.enterContext(
+            patch.object(
+                cmux,
+                "message",
+                return_value={
+                    "delivery": "queued",
+                    "message_id": self.ticket[:8],
+                    "session_id": self.sid,
+                    "_original": self.ticket,
+                },
+            )
+        )
+        self.original = {
+            "id": self.ticket,
+            "state": "queued",
+            "sender_surface_id": "source",
+            "recipient_surface_id": "surface",
+        }
+        self.mail = self.enterContext(patch.object(cmux, "inbox", return_value=[self.original]))
+        self.server = build_server(self.hub, decision_cli=CLI)
+
+    async def call(self, name, **args):
+        result = await self.server.call_tool(name, args)
+        assert isinstance(result, tuple)
+        return result[1]
+
+    def enable_alerts(self):
+        command = Command(type="command", argv=["/bin/echo"], allow_manual=True)
+        config = Config(notifiers=[command], notify_on_attention=True)
+        alerts = Notifications(self.hub, config)
+        self.server = build_server(self.hub, notifications=alerts, decision_cli=CLI)
+        return alerts
+
+    async def test_voice_briefing_priority_privacy_and_partial_scan(self):
+        self.screen.return_value = MENU
+        self.external.return_value = self.live, ["Incomplete scan"]
+        ticket = await self.call(
+            "request_decision",
+            session_id=self.sid,
+            question="Format?",
+            options=["Text", "JSON"],
+            recommendation="Text",
+            details="private notes",
+        )
+        other = replace(
+            self.agent,
+            uid="other",
+            state="working",
+            terminal=Terminal("herdr", "pane", "work", True),
+        )
+        self.live[other.id] = (other, self.root)
+        with patch.object(herdr, "screen", return_value=MENU):
+            page = await self.call("what_needs_me", limit=1)
+            self.assertEqual(page["warnings"], ["Incomplete scan"])
+            self.assertEqual(page["count"], 2)
+            (first,) = page["items"]
+            self.assertEqual(
+                (first["id"], first["next"], first["recommendation"]),
+                (ticket["id"], "answer_decision", "Text"),
+            )
+            self.assertNotIn("private", json.dumps(page).lower())
+            self.assertNotIn(ticket["token"], json.dumps(page))
+            (second,) = (await self.call("what_needs_me", offset=1))["items"]
+            self.assertEqual(second["waiting_for"], "terminal choice")
+            self.assertEqual(second["session_id"], other.id)
+            self.assertNotIn("Private screen", json.dumps(second))
+        self.sent.assert_not_called()
+
+    async def test_cmux_queue_survives_restart_and_wakes_once_without_replaying(self):
+        receipt = await self.call("send_message", session_id=self.sid, text="Work on the report")
+        self.assertNotIn(str(self.root), json.dumps(receipt))
+        self.assertNotIn(self.ticket, json.dumps(receipt))
+        self.server = build_server(self.hub)
+        with patch.object(cmux, "wake") as wake:
+            (row,) = (await self.call("what_needs_me"))["items"]
+            wake.assert_not_called()
+            self.assertEqual(row["id"], receipt["follow_up_id"])
+            self.assertEqual(row["next"], "wake")
+            self.mail.side_effect = [[self.original]] * 3 + [[{**self.original, "state": "read"}]]
+            with patch.object(cmux.time, "sleep"):
+                result = await self.call("follow_up", id=row["id"], action="wake")
+            wake.assert_called_once_with(self.agent, self.ticket)
+            self.assertEqual(result["delivery"], "read")
+            self.sent.assert_called_once()
+            self.assertEqual((await self.call("what_needs_me"))["count"], 0)
+            with self.assertRaises(ToolError):
+                await self.call("follow_up", id=row["id"], action="wake")
+        self.assertNotIn(b"Work on the report", (self.config / "decisions.sqlite3").read_bytes())
+
+    async def test_queue_does_not_trust_wrong_surface_sender_or_project(self):
+        receipt = await self.call("send_message", session_id=self.sid, text="test")
+        uid = receipt["follow_up_id"]
+        with patch.object(cmux, "wake") as wake:
+            self.mail.return_value = [
+                {**self.original, "sender_surface_id": "stranger", "state": "read"}
+            ]
+            self.assertEqual((await self.call("what_needs_me"))["items"][0]["status"], "unknown")
+            self.assertEqual(
+                (await self.call("follow_up", id=uid, action="wake"))["delivery"], "unknown"
+            )
+            self.live[self.sid] = (
+                replace(self.agent, terminal=Terminal("cmux", "other", "work", True)),
+                self.root,
+            )
+            with self.assertRaises(ToolError):
+                await self.call("follow_up", id=uid, action="wake")
+            wake.assert_not_called()
+        other = self.root / "other" / self.root.name
+        other.mkdir(parents=True)
+        self.hub.roots[self.root.name] = other
+        self.live.clear()
+        self.assertEqual((await self.call("what_needs_me"))["count"], 0)
+        with self.assertRaises(ToolError):
+            await self.call("follow_up", id=uid, action="dismiss")
+
+    async def test_passive_receipt_and_storage_failure_do_not_retry(self):
+        await self.call("send_message", session_id=self.sid, text="first")
+        self.original["state"] = "delivered"
+        self.assertEqual((await self.call("what_needs_me"))["items"], [])
+        self.mail.return_value = []
+        self.assertEqual((await self.call("what_needs_me"))["items"], [])
+        with patch("agent_remote_mcp.attention.database", side_effect=sqlite3.Error("private")):
+            result = await self.call("send_message", session_id=self.sid, text="second")
+        self.assertIn("Verify", result["tracking_error"])
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(self.sent.call_count, 2)
+
+    async def test_partial_launch_and_herdr_timeout_need_explicit_verification(self):
+        startup = Startup("workspace", True, "sign-in", "not_submitted")
+        with patch.object(cmux, "spawn", return_value=startup) as spawn:
+            launch = await self.call("spawn_agent", project="example", agent="agy", task="Test")
+            spawn.assert_called_once()
+        agent = replace(self.agent, terminal=Terminal("herdr", "pane", "work", True))
+        self.live[self.sid] = (agent, self.root)
+        with (
+            patch.object(herdr, "screen", return_value="› "),
+            patch.object(
+                herdr, "message", side_effect=DeliveryUnconfirmed("Unconfirmed")
+            ) as message,
+        ):
+            receipt = await self.call("send_message", session_id=self.sid, text="Test")
+            rows = (await self.call("what_needs_me"))["items"]
+            self.assertEqual(
+                [r["id"] for r in rows], [launch["follow_up_id"], receipt["follow_up_id"]]
+            )
+            self.assertEqual(rows[0]["waiting_for"], "sign-in")
+            self.assertEqual(rows[1]["status"], "unknown")
+            for row in rows:
+                with self.assertRaises(ToolError):
+                    await self.call("follow_up", id=row["id"], action="wake")
+                self.assertTrue(
+                    (await self.call("follow_up", id=row["id"], action="dismiss"))["dismissed"]
+                )
+            self.assertEqual((await self.call("what_needs_me"))["count"], 0)
+            message.assert_called_once()
+
+    async def test_overdue_pickup_only_reminds_original_idle_agent(self):
+        inbox = Decisions(self.hub, None)
+        for local in (True, False):
+            ticket = inbox.request(self.sid, "Format?", [], None, local, None)
+            inbox.answer(ticket["id"], "Private answer")
+            with self.assertRaises(ToolError):
+                await self.call("follow_up", id=ticket["id"], action="resume_decision")
+            with patch("agent_remote_mcp.decisions.ACK_TIMEOUT", 0):
+                if local:
+                    with self.assertRaises(ToolError):
+                        await self.call("follow_up", id=ticket["id"], action="resume_decision")
+                    continue
+                self.live[self.sid] = (replace(self.agent, state="working"), self.root)
+                with self.assertRaises(ToolError):
+                    await self.call("follow_up", id=ticket["id"], action="resume_decision")
+                self.live[self.sid] = (self.agent, self.root)
+                response = await self.call("follow_up", id=ticket["id"], action="resume_decision")
+                self.assertEqual(response["delivery"], "queued")
+                self.sent.assert_called_once()
+                target, text = self.sent.call_args.args
+                self.assertEqual(target, self.agent)
+                self.assertIn(f"{CLI} --resume {ticket['id']} --session-id {self.sid}", text)
+                self.assertNotIn(ticket["token"], text)
+                self.assertNotIn("Private answer", text)
+                self.assertNotIn("Private answer", json.dumps(await self.call("what_needs_me")))
+
+    async def test_helper_is_scoped_and_never_gets_the_screen(self):
+        helper = replace(self.agent, uid="helper", terminal=Terminal("cmux", "other", "work", True))
+        for member, root in [
+            (self.agent, self.root),
+            (helper, self.root.parent),
+            (replace(helper, state="working"), self.root),
+        ]:
+            self.live[member.id] = (member, root)
+            with self.assertRaises(ToolError):
+                await self.call("ask_helper", session_id=self.sid, helper_session_id=member.id)
+        self.sent.assert_not_called()
+        self.live[helper.id] = (helper, self.root)
+        self.screen.return_value = "› Private draft"
+        self.sent.return_value = {"delivery": "read", "session_id": helper.id}
+        receipt = await self.call("ask_helper", session_id=self.sid, helper_session_id=helper.id)
+        self.assertEqual(receipt["session_id"], helper.id)
+        self.sent.assert_called_once()
+        target, text = self.sent.call_args.args
+        self.assertEqual(target, helper)
+        self.assertIn("Preserve drafts", text)
+        self.assertIn(self.sid, text)
+        self.assertNotIn("Private draft", text)
+
+    async def test_menu_helper_rechecks_explicit_choice_and_refuses_approvals(self):
+        helper = replace(self.agent, uid="helper", terminal=Terminal("cmux", "other", "work", True))
+        self.live[helper.id] = (helper, self.root)
+        choice = {
+            "session_id": self.sid,
+            "helper_session_id": helper.id,
+            "question": "Which format?",
+            "choice": "JSON",
+        }
+        menu = MENU.replace("Private screen", "Which format?")
+        self.screen.side_effect = lambda *args: menu if args[-1] == "surface" else "› "
+        (item,) = (await self.call("what_needs_me"))["items"]
+        self.assertEqual(item["options"], ["Text", "JSON"])
+        self.assertEqual(item["question"], choice["question"])
+        for args in ({"choice": "other"}, {"question": "Changed?"}, {"choice": None}):
+            with self.assertRaises(ToolError):
+                await self.call("ask_helper", **(choice | args))
+        original = menu
+        for prompt in ("Allow execution?", "Do you trust these files?", "Approve changes?"):
+            menu = original.replace("Which format?", prompt)
+            with self.assertRaises(ToolError):
+                await self.call("ask_helper", **(choice | {"question": prompt}))
+        self.sent.assert_not_called()
+        menu = original
+        self.sent.return_value = {"delivery": "read", "session_id": helper.id}
+        answer = await self.call("ask_helper", **choice)
+        self.assertIn("Help request only", answer["delivery_note"])
+        self.assertIn('"choice": "JSON"', self.sent.call_args.args[1])
+        self.assertIn("Stop on a mismatch", self.sent.call_args.args[1])
+
+    async def test_alerts_wait_for_stable_input_and_deduplicate_across_restart(self):
+        alerts = self.enable_alerts()
+        with patch("agent_remote_mcp.notifications.send") as send:
+            self.screen.return_value = MENU
+            alerts.check()
+            send.assert_not_called()
+            alerts.next_check = 0
+            alerts.check()
+            send.assert_called_once()
+            self.assertNotIn("Example", str(send.call_args))
+            self.assertNotIn("Private screen", str(send.call_args))
+            alerts = self.enable_alerts()
+            for _ in range(2):
+                alerts.next_check = 0
+                alerts.check()
+            send.assert_called_once()
+            self.screen.return_value = "› "
+            alerts.next_check = 0
+            alerts.check()
+            self.screen.return_value = MENU
+            for _ in range(2):
+                alerts.next_check = 0
+                alerts.check()
+            self.assertEqual(send.call_count, 2)
+
+    async def test_late_alerts_batch_retry_and_stop_on_pickup(self):
+        alerts = self.enable_alerts()
+        await self.call("send_message", session_id=self.sid, text="Test")
+        inbox = Decisions(self.hub, None)
+        ticket = inbox.request(self.sid, "Which?", [], None, False, None)
+        inbox.answer(ticket["id"], "Test")
+        with patch("agent_remote_mcp.notifications.send") as send:
+            alerts.check()
+            send.assert_not_called()
+            with database() as db:
+                db.execute("UPDATE followups SET created=0")
+                db.execute("UPDATE decisions SET answered=1")
+            send.side_effect = OSError
+            alerts.next_check = 0
+            alerts.check()
+            send.side_effect = None
+            alerts.next_check = 0
+            alerts.check()
+            self.assertEqual(send.call_count, 2)
+            alerts.next_check = 0
+            alerts.check()
+            self.assertEqual(send.call_count, 2)
+            inbox.pickup(ticket["id"], ticket["token"], False)
+            inbox.pickup(ticket["id"], ticket["token"], True)
+            self.original["state"] = "read"
+            self.assertEqual((await self.call("what_needs_me"))["count"], 0)
+
+    async def test_optional_launch_guide_and_read_only_boundary(self):
+        settings = self.config / "helpers.toml"
+        settings.write_text("guide_agents = true\ncomputer_use = false")
+        settings.chmod(0o600)
+        self.server = build_server(self.hub, decision_cli=CLI)
+        self.assertNotIn("ask_helper", {t.name for t in await self.server.list_tools()})
+        with patch.object(cmux, "spawn", return_value=self.agent) as launch:
+            await self.call("spawn_agent", project="example", agent="codex", task="Test")
+            self.assertIn(CLI, launch.call_args.args[2])
+            self.assertIn("needs_local_presence", launch.call_args.args[2])
+        restricted = build_server(self.hub, read_only=True)
+        self.assertTrue(
+            {"ask_helper", "follow_up", "what_needs_me"}.isdisjoint(
+                t.name for t in await restricted.list_tools()
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "allow_manual"):
+            build_server(
+                self.hub,
+                notifications=Notifications(
+                    self.hub,
+                    Config(
+                        notify_on_attention=True,
+                        notifiers=[Command(type="command", argv=["/bin/echo"])],
+                    ),
+                ),
+            )

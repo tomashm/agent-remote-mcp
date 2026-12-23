@@ -30,17 +30,18 @@ def private_config[T: BaseModel](name: str, schema: type[T]) -> T | None:
 class Helpers(BaseModel, extra="forbid"):
     computer_use: StrictBool = True
     prefer_claude_chrome: StrictBool = True
+    guide_agents: StrictBool = False
 
     def instructions(self) -> str:
         guide = (
             "Try normal delivery first. If blocked, use the active terminal adapter's safe input "
             "path if available (cmux or Herdr). No tmux is required. Never resend a queued task, "
-            "submit a draft or answer a menu on the user's behalf."
+            "submit a draft or decide a menu choice for the user."
         )
         if self.computer_use:
             guide += (
-                " If the user is away and these paths cannot unblock the session, use an existing "
-                "helper with computer use or start one with spawn_agent only within the user's "
+                " If the user is away and these paths cannot unblock the session, use ask_helper "
+                "with an existing agent with computer use or start one with spawn_agent only within the user's "
                 "authorization. Verify screen access first. Never bypass local approvals or sign-in."
             )
             if self.prefer_claude_chrome:

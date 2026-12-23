@@ -264,7 +264,7 @@ class SharingTests(unittest.TestCase):
                     )
                     self.assertEqual(result.headers["cache-control"], "no-store")
                     self.assertEqual(
-                        len(result.json()["result"]["tools"]), 8 if access is Access.READ else 15
+                        len(result.json()["result"]["tools"]), 8 if access is Access.READ else 18
                     )
                     return json.loads((self.project / "args").read_text())
                 time.sleep(0.03)
@@ -493,6 +493,11 @@ print(json.dumps(result))
                     (decision,) = rows
                     self.assertEqual(decision["session_id"], "codex/" + uid)
                     self.assertNotIn("token", decision)
+                    (brief,) = call("what_needs_me")["items"]
+                    self.assertEqual(
+                        (brief["id"], brief["next"]), (decision["id"], "answer_decision")
+                    )
+                    self.assertNotIn("token", brief)
                     (session,) = call("list_sessions", state="needs_input")["sessions"]
                     self.assertFalse(session["can_send"] or session["can_interrupt"])
                     if adapter == "herdr":
@@ -550,7 +555,14 @@ print(json.dumps(result))
             self.local_server(*flags)
             after = tools()
 
-        for name in ("send_message", "spawn_agent", "interrupt_session", "answer_decision"):
+        for name in (
+            "send_message",
+            "spawn_agent",
+            "interrupt_session",
+            "answer_decision",
+            "follow_up",
+            "ask_helper",
+        ):
             self.assertIs(before[name]["annotations"]["destructiveHint"], True)
             self.assertIs(after[name]["annotations"]["destructiveHint"], False)
             self.assertIs(after[name]["annotations"]["readOnlyHint"], False)

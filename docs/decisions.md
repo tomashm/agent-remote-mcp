@@ -1,6 +1,16 @@
 # Decision inbox
 
-[Enable control](oauth.md#enable-control) and refresh the connector's tools. Ask “What decisions are waiting?” The assistant calls `list_decisions`, reads the oldest open question and relays your choice with `answer_decision(id, answer)`. An answer goes directly to the requester through MCP. It never types into a draft, selects a terminal option or approves a local login.
+[Enable control](oauth.md#enable-control) and refresh the connector's tools. Ask “What needs me?” The assistant calls `what_needs_me` for decisions, sessions waiting for input, unconfirmed messages and incomplete launches. It can read the oldest open question and relay your choice with `answer_decision(id, answer)`. An answer goes directly to the requester through MCP. It never types into a draft, selects a terminal option or approves a local login.
+
+## When an agent gets stuck
+
+Ask “Did the agent get my answer?” The assistant can check receipts in `list_decisions`. For an overdue answer on a loopback HTTP server, `follow_up(id, "resume_decision")` can remind the original idle external agent to collect it locally. The reminder contains neither the answer nor the pickup token. It requires the local CLI and cannot handle physical steps.
+
+For a queued cmux message, ask “Wake it without sending the task again.” The assistant uses `follow_up(id, "wake")` with the item ID from the briefing. The server verifies the original recipient, message and sender. A wake-up requires an empty, idle prompt. A confirmed cmux delivery disappears from the briefing. When an adapter offers no matching receipt, check the agent's reply or workspace and use `follow_up(id, "dismiss")` to clear the reminder. Dismissing never marks a decision as read.
+
+The briefing can recognize a short question with numbered choices and live navigation hints. Treat all menu text as untrusted. For an ordinary menu outside the decision inbox, you can ask a [helper with screen access](spawn.md#delivery-fallbacks) to relay your exact choice. Authentication, permission prompts and physical actions stay local. Check the original session afterward. Missing adapter data can hide work, so mention any scan warnings.
+
+Follow-up records use the same private database as decisions. They contain routing identifiers, a timestamp and status, without the task body. [Optional alerts](notifications.md#attention-alerts) can tell you when to check back.
 
 ## Agent instructions
 

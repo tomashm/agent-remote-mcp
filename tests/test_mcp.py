@@ -20,7 +20,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.fastmcp.exceptions import ToolError
 from test_direct import install_stubs
 
-from agent_remote_mcp.backend import Live, Terminal
+from agent_remote_mcp.backend import Live, Startup, Terminal
 from agent_remote_mcp.config import SKIP_PERMISSIONS
 from agent_remote_mcp.http import Access, authenticated, load_key
 from agent_remote_mcp.notifications import Command, Config, Notifications
@@ -43,6 +43,49 @@ DECISIONS = {"list_decisions", "request_decision", "answer_decision", "wait_for_
 
 
 class InteractiveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_fallback_policy_and_partial_launch_result(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"HOME": str(home)}))
+        project = home / "example"
+        project.mkdir()
+        hub = Sessions({"example": project}, "cmux")
+        config = home / ".config/agent-remote-mcp/helpers.toml"
+        config.parent.mkdir(parents=True)
+        server = build_server(hub)
+        tools = {t.name: t for t in await server.list_tools()}
+        for guide in (server.instructions, tools["spawn_agent"].description):
+            assert guide
+            self.assertLess(guide.index("normal delivery"), guide.index("terminal adapter"))
+            self.assertLess(guide.index("terminal adapter"), guide.index("computer use"))
+            self.assertIn("Claude agent with Chrome", guide)
+            self.assertIn("No tmux is required", guide)
+        with patch(
+            "agent_remote_mcp.cmux.spawn",
+            return_value=Startup("Workspace", True, "sign-in", "unconfirmed"),
+        ):
+            response = await server.call_tool(
+                "spawn_agent", {"project": "example", "agent": "claude", "task": "test"}
+            )
+            assert isinstance(response, tuple) and isinstance(response[1], dict)
+            self.assertIsNone(response[1]["launch_id"])
+            self.assertEqual(response[1]["waiting_for"], "sign-in")
+            self.assertFalse(response[1]["can_send"])
+        config.write_text("prefer_claude_chrome=false")
+        config.chmod(0o600)
+        guide = build_server(hub).instructions or ""
+        self.assertNotIn("Chrome", guide)
+        self.assertIn("computer use", guide)
+        config.write_text("computer_use=false")
+        restricted = build_server(hub)
+        self.assertNotIn("computer use", restricted.instructions or "")
+        self.assertFalse(
+            any("computer use" in (t.description or "") for t in await restricted.list_tools())
+        )
+        config.chmod(0o644)
+        with self.assertRaises(ValueError):
+            build_server(hub)
+        self.assertNotIn("computer use", build_server(hub, read_only=True).instructions or "")
+
     async def test_control_hints_require_all_agents_and_are_per_server(self):
         hub = Sessions({})
         config = Config(notifiers=[Command(type="command", argv=["/bin/echo"])])

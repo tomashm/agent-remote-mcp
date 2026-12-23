@@ -8,7 +8,18 @@ from contextlib import suppress
 from pathlib import Path
 from secrets import token_hex
 
-from .backend import AGENTS, Agent, Live, State, Terminal, choice_visible, uuid, visible_prompt
+from .backend import (
+    AGENTS,
+    Agent,
+    Live,
+    Startup,
+    State,
+    Terminal,
+    choice_visible,
+    startup_prompt,
+    uuid,
+    visible_prompt,
+)
 from .local import run
 
 STATES: dict[str, State] = {
@@ -35,14 +46,17 @@ def conversation_id(row: dict) -> str | None:
     return uuid(row.get("agent_session_id"))
 
 
-def submit(address: str, text: str) -> dict:
+def submit(address: str, text: str, *, wait: bool = False) -> dict:
     # Herdr treats a leading dash as an option even after --.
-    return command("agent", "prompt", address, f" {text}" if text.startswith("-") else text)
+    flags = (
+        ("--wait", "--until", "working", "--until", "blocked", "--timeout", "5500") if wait else ()
+    )
+    return command("agent", "prompt", address, f" {text}" if text.startswith("-") else text, *flags)
 
 
 def spawn(
     root: Path, agent: Agent, task: str, extra_args: tuple[str, ...]
-) -> tuple[str, str] | None:
+) -> tuple[str, str] | Startup | None:
     """Return the new pane and agent name. Only fall back before creating a workspace."""
     try:
         if not isinstance(command("workspace", "list").get("workspaces"), list):
@@ -62,39 +76,64 @@ def spawn(
             or Path(pane["cwd"]).resolve() != root
         ):
             raise ValueError("Invalid Herdr pane.")
-        started = command(
-            "agent",
-            "start",
-            name,
-            "--kind",
-            agent,
-            "--pane",
-            target_id,
-            "--timeout",
-            "12000",
-            "--",
-            *extra_args,
-        )["agent"]
+        address = name
+        try:
+            started = command(
+                "agent",
+                "start",
+                name,
+                "--kind",
+                agent,
+                "--pane",
+                target_id,
+                "--timeout",
+                "12000",
+                "--",
+                *extra_args,
+            )["agent"]
+        except (OSError, ValueError, TypeError, KeyError):
+            # Startup can time out before the name is bound. Only inspect the original pane.
+            address = target_id
+            try:
+                started = command("agent", "get", target_id)["agent"]
+            except (OSError, ValueError, TypeError, KeyError):
+                return Startup(target_id, False, None, "not_submitted")
         if (
             started["pane_id"] != target_id
             or started["terminal_id"] != pane["terminal_id"]
-            or started["name"] != name
+            or (address == name and started.get("name") != name)
             or AGENTS.get(started["agent"].casefold()) != agent
             or Path(started.get("foreground_cwd") or started["cwd"]).resolve() != root
-            or started["interactive_ready"] is not True
-            or STATES.get(started["agent_status"]) != "idle"
         ):
             raise ValueError("Herdr could not confirm the new agent.")
+        if (
+            address != name
+            or started.get("interactive_ready") is not True
+            or STATES.get(started.get("agent_status")) != "idle"
+        ):
+            reason = "local input" if started.get("agent_status") == "blocked" else None
+            with suppress(OSError, ValueError):
+                view = run(
+                    "herdr", "agent", "read", address, "--source", "visible", "--lines", "24"
+                )
+                reason = startup_prompt(view) or reason
+            return Startup(address, True, reason, "not_submitted")
 
         # The unique name follows this agent only. A pane can outlive its occupant.
-        row = submit(name, task)["agent"]
+        try:
+            row = submit(name, task)["agent"]
+        except (OSError, ValueError, TypeError, KeyError):
+            return Startup(name, True, None, "unconfirmed")
         # Codex may report its conversation ID only after the first prompt.
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             if row.get("agent_status") in ("working", "done", "blocked") and conversation_id(row):
                 break
             time.sleep(0.2)
-            row = command("agent", "get", name)["agent"]
+            try:
+                row = command("agent", "get", name)["agent"]
+            except (OSError, ValueError, TypeError, KeyError):
+                break
         return target_id, name
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise ValueError(
@@ -171,32 +210,68 @@ def waiting(session: Live) -> bool:
     return False
 
 
-def slash_command(session: Live, text: str) -> None:
-    pane = target(session)
-    view = run("herdr", "agent", "read", pane, "--source", "visible", "--format", "ansi")
+def prompt_view(session: Live) -> str:
+    view = run("herdr", "agent", "read", target(session), "--source", "visible", "--format", "ansi")
     # Codex renders a dim suggestion in an otherwise empty input field.
     if session.agent == "codex":
         view = re.sub(r"\x1b\[2m[^\x1b\n]*\x1b\[0m(?=[ \t\r]*$)", "", view, flags=re.MULTILINE)
-    if visible_prompt(session.agent, re.sub(r"\x1b\[[0-9;]*m", "", view)) != "":
-        raise ValueError("Slash commands require an empty prompt.")
+    return re.sub(r"\x1b\[[0-9;]*m", "", view)
+
+
+def checked_pane(session: Live) -> str:
+    pane = target(session)
     current = next((s for s in discover() if target(s) == pane), None)
     if (
         not current
         or current.agent != session.agent
         or (current.id != session.id and not (current.pid and current.pid == session.pid))
         or not current.can_send
-        or current.state != "idle"
+        or current.state != session.state
     ):
-        raise ValueError("The live terminal changed. Refresh list_sessions.")
-    submit(pane, text)
+        raise ValueError("Not delivered. The live terminal changed. Refresh list_sessions.")
+    return pane
+
+
+def slash_command(session: Live, text: str) -> None:
+    if session.state != "idle" or visible_prompt(session.agent, prompt_view(session)) != "":
+        raise ValueError("Slash commands require an empty prompt.")
+    submit(checked_pane(session), text)
 
 
 def message(session: Live, text: str) -> dict:
-    pane = target(session)
-    if not session.can_send or session.state not in ("idle", "working") or waiting(session):
-        raise ValueError("Herdr must report an agent ready for a prompt.")
-    submit(pane, text)
-    return {"session_id": session.id, "delivery": "submitted"}
+    if not session.can_send or session.state not in ("idle", "working"):
+        raise ValueError("Not delivered. Herdr must report an agent ready for a prompt.")
+    view = prompt_view(session)
+    draft = visible_prompt(session.agent, view)
+    if (
+        session.agent == "agy"
+        and draft
+        and re.fullmatch(r"[\w-]+ mode: .*\(shift\+tab to cycle\)", draft)
+    ):
+        draft = ""
+    if choice_visible(view) or draft != "":
+        raise ValueError("Not delivered. Cannot verify an empty Herdr prompt. No input sent.")
+    pane = checked_pane(session)
+    try:
+        result = submit(pane, text, wait=session.state == "idle")
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError("Delivery unconfirmed. Check the Herdr pane before resending.") from exc
+    agent = result.get("agent", {})
+    if (
+        session.state == "idle"
+        and agent.get("pane_id") == pane
+        and agent.get("agent_status") in ("working", "blocked")
+    ):
+        return {
+            "session_id": session.id,
+            "delivery": "submitted",
+            "delivery_note": "Herdr observed new activity. Check the next reply for confirmation.",
+        }
+    return {
+        "session_id": session.id,
+        "delivery": "submitted",
+        "delivery_note": "Herdr submitted the prompt. Agent pickup is unconfirmed. Check the next reply.",
+    }
 
 
 def interrupt(session: Live) -> dict:

@@ -41,6 +41,8 @@ The session must be idle with an empty prompt in [cmux or Herdr](adapters.md). C
 
 ## Waiting for a reply
 
+Check `delivery` and `delivery_note` after `send_message`. A queued message has not been delivered yet. A submission alone does not prove pickup. Use the same `message_id` with `read_session` or `wait_for_session` to check a cmux receipt. Never replay the task to wake an agent. See [delivery fallbacks](spawn.md#delivery-fallbacks).
+
 For example, ask “Wait up to 30 seconds for Claude Code to answer and tell me if it needs a decision.” One call returns the usual `read_session` details with `previous_state`, `changed` and `timed_out`. A matching direct reply returns immediately, even if it arrived before the call. Without a message ID, the wait starts from the current replies and state. A timeout leaves the session running.
 
 If cmux or its inbox is unavailable, `wait_for_session` follows new replies and state changes while the session remains readable. Only `direct_replies` confirms an answer to the specific message. An unknown session or a message from a different sender still produces an error.

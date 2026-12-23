@@ -8,7 +8,17 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import cmux, codex, herdr, hooks, transcripts
-from .backend import Adapter, Agent, Live, State, project_root, timestamp, uuid
+from .backend import (
+    Adapter,
+    Agent,
+    Live,
+    Startup,
+    State,
+    project_root,
+    startup_prompt,
+    timestamp,
+    uuid,
+)
 from .direct import Direct
 from .local import run
 from .projects import get_project
@@ -158,10 +168,14 @@ class Sessions:
         flags = self.direct.spawn_args.get(agent, ())
         if self.adapter == "cmux":
             session = cmux.spawn(root, agent, task, flags, self.roots)
+            if isinstance(session, Startup):
+                return session.summary(agent, project)
             if session is not None:
-                return {**describe(session, root), "launch_id": session.id}
+                return launched(session, root)
         elif self.adapter == "herdr":
             address = herdr.spawn(root, agent, task, flags)
+            if isinstance(address, Startup):
+                return address.summary(agent, project)
             if address is not None:
                 # Resolve through normal discovery so a foreground PID and a native
                 # conversation map to the same ID that list_sessions will return.
@@ -173,8 +187,8 @@ class Sessions:
                         and session.agent == agent
                         and owner == root
                     ):
-                        return {**describe(session, root), "launch_id": session.id}
-                raise ValueError("Agent not confirmed. Check Herdr before retrying.")
+                        return launched(session, root)
+                return Startup(address[1], True, None, "submitted").summary(agent, project)
         return self.direct.spawn(root, agent, task)
 
     def external(self) -> tuple[dict[str, tuple[Live, Path]], list[str]]:
@@ -261,12 +275,13 @@ class Sessions:
         session, _ = self.resolve(session_id)
         if not session.can_send:
             raise ValueError(
-                "This session cannot accept a message. Check its state and terminal adapter."
+                "Not delivered. This session cannot accept a message. Check its state and terminal adapter."
             )
         if session.loaded:
             return codex.message(session, text)
         if session.terminal and session.terminal.adapter == "cmux":
-            return cmux.message(session, text)
+            with self._command_lock:
+                return cmux.message(session, text)
         return herdr.message(session, text)
 
     def _slash_command(self, session_id: str, text: str) -> dict:
@@ -301,6 +316,22 @@ class Sessions:
         if session.terminal and session.terminal.adapter == "cmux":
             return cmux.interrupt(session)
         return herdr.interrupt(session)
+
+
+def launched(session: Live, root: Path) -> dict:
+    row = describe(session, root)
+    if row["state"] == "needs_input":
+        try:
+            screen = (
+                cmux.screen(session)
+                if session.terminal and session.terminal.adapter == "cmux"
+                else herdr.screen(session)
+            )
+            reason = startup_prompt(screen)
+        except (OSError, ValueError):
+            reason = None
+        row["waiting_for"] = reason or "local input"
+    return {**row, "launch_id": session.id}
 
 
 def describe(session: Live, root: Path) -> dict:

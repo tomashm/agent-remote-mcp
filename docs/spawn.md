@@ -18,6 +18,19 @@ Each array item is one literal argument. Leave prompt input, output format, work
 
 Keep secrets out of arguments. The initial task for an interactive cmux session can be visible to local process monitors.
 
+## Delivery fallbacks
+
+The server instructs control clients to try ordinary delivery first, then safe input through the selected terminal adapter if available. No tmux installation is required. If the user is away and the session is still stuck, an authorized assistant can use a helper with computer use. For browser work the default preference is Claude with Chrome integration when available. The assistant must preserve drafts, approvals and local authentication.
+
+To change these instructions, create `~/.config/agent-remote-mcp/helpers.toml` with permissions `600` and restart the server. Both options default to true.
+
+```toml
+computer_use = true
+prefer_claude_chrome = true
+```
+
+Set `computer_use = false` to omit the helper suggestion, or `prefer_claude_chrome = false` to leave the browser choice open. These settings only change guidance. They grant no permissions, install no browser integration and start no agents automatically.
+
 ## Permission checks
 
 Use `skip_permissions = true` only in an isolated environment. Every control client can start agents with these permissions. [Claude Code](https://code.claude.com/docs/en/cli-reference) and [agy](https://antigravity.google/docs/cli/headless/) receive `--dangerously-skip-permissions`. [Codex](https://developers.openai.com/codex/cli/reference/) receives `--dangerously-bypass-approvals-and-sandbox`, which also disables sandboxing. Remove any conflicting `--sandbox` setting first.

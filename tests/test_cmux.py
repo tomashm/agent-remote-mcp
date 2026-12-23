@@ -260,12 +260,13 @@ class AgentTests(unittest.TestCase):
                 rpc.side_effect = [ping, result]
                 with self.assertRaisesRegex(ValueError, "before retrying"):
                     self.hub.spawn("project", "codex", "test")
-            rpc.side_effect = [ping, {"surface_id": SURFACE}]
-            with (
-                patch.object(cmux.time, "monotonic", side_effect=[0, 16]),
-                self.assertRaisesRegex(ValueError, "not registered"),
-            ):
-                self.hub.spawn("project", "codex", "test")
+            rpc.side_effect = [ping, {"surface_id": SURFACE}, ValueError("offline")]
+            with patch.object(cmux.time, "monotonic", side_effect=[0, 16]):
+                launch = self.hub.spawn("project", "codex", "test")
+            self.assertIsNone(launch["launch_id"])
+            self.assertEqual(launch["startup"], "workspace_created")
+            self.assertEqual(launch["task_status"], "not_submitted")
+            self.assertFalse(launch["can_send"] or launch["can_interrupt"])
             direct.assert_not_called()
 
     def test_launch_refuses_another_agent_or_project_on_the_same_surface(self):
@@ -428,6 +429,7 @@ class AgentTests(unittest.TestCase):
             patch.object(cmux, "rpc", side_effect=rpc),
             patch.object(cmux.shutil, "which", return_value="/bin/agent-msg"),
             patch.object(cmux, "run", return_value="sent 12345678 to agent: queued") as send,
+            patch.object(cmux, "outgoing", return_value={"state": "delivered"}),
         ):
             hub = Sessions(roots, "cmux")
             launch = hub.spawn(parent.name, "claude", "test")
@@ -442,7 +444,9 @@ class AgentTests(unittest.TestCase):
                 self.assertTrue(listed["can_send"])
                 self.assertEqual(server.read(sid, 1, False, None)["directory"], ".")
             server.send(sid, "continue")
-            send.assert_called_once_with("agent-msg", UID, "-", stdin="continue", extra_env=None)
+            send.assert_called_once_with(
+                "agent-msg", SURFACE, "-", stdin="continue", extra_env=None
+            )
 
             # A terminal can enter the repository before the first registration poll.
             reports.return_value = []
@@ -475,6 +479,7 @@ class AgentTests(unittest.TestCase):
         with (
             patch("agent_remote_mcp.sessions.claude_sessions", return_value=[native, native]),
             patch("agent_remote_mcp.cmux.active_rows") as registry,
+            patch.object(cmux, "outgoing", return_value={"state": "read"}),
             patch("agent_remote_mcp.cmux.rpc", return_value=INPUT),
             patch("agent_remote_mcp.cmux.shutil.which", return_value="/bin/agent-msg"),
             patch(
@@ -590,13 +595,141 @@ class AgentTests(unittest.TestCase):
             patch("agent_remote_mcp.cmux.shutil.which", return_value="/bin/agent-msg"),
             patch("agent_remote_mcp.cmux.rpc", return_value=INPUT),
             patch(
-                "agent_remote_mcp.cmux.run", return_value="sent ABCD1234 to codex abcdef12: queued"
+                "agent_remote_mcp.cmux.run", return_value="sent ABCD1234 to claude abcdef12: queued"
             ) as cmd,
+            patch.object(cmux.time, "sleep"),
+            patch.object(cmux, "outgoing", return_value={"state": "queued"}),
         ):
-            receipt = cmux.message(self.session, payload)
-            cmd.assert_called_once_with("agent-msg", UID, "-", stdin=payload, extra_env=None)
+            receipt = cmux.message(replace(self.session, agent="claude"), payload)
+            cmd.assert_called_once_with("agent-msg", SURFACE, "-", stdin=payload, extra_env=None)
             self.assertEqual(receipt["message_id"], "ABCD1234")
             self.assertEqual(receipt["delivery"], "queued")
+            self.assertIn("Not delivered", receipt["delivery_note"])
+
+    def test_safe_wake_for_stale_busy_flag_never_replays_message(self):
+        session = replace(self.session, pid=42, state="idle")
+        alert = "Check your cmux inbox."
+        queued = {
+            "state": "queued",
+            "id": UID,
+            "sender_surface_id": SENDER,
+            "recipient_surface_id": SURFACE,
+        }
+        received = {**queued, "state": "read"}
+        with (
+            patch.object(cmux, "discover", return_value=[session]),
+            patch.object(cmux, "foreground_pid", return_value=42),
+            patch.object(
+                cmux,
+                "input_state",
+                side_effect=[INPUT, INPUT, {**INPUT, "state": "draft", "draft_length": len(alert)}],
+            ),
+            patch.object(cmux, "inbox", side_effect=[[queued]] * 5 + [[received]]),
+            patch.object(
+                cmux, "run", side_effect=[json.dumps(queued), "› ", "OK", f"› {alert}", "OK"]
+            ) as run,
+            patch.object(cmux.time, "sleep"),
+        ):
+            receipt = cmux.message(session, "Work on the report")
+            self.assertEqual(receipt["delivery"], "read")
+            self.assertEqual(receipt["message_id"], UID[:8])
+            self.assertEqual(
+                [c.args[1] for c in run.call_args_list],
+                ["agent", "read-screen", "send", "read-screen", "send-key"],
+            )
+            self.assertEqual(run.call_args_list[2].args[-1], alert)
+            self.assertEqual(run.call_args_list[0].kwargs["stdin"], "Work on the report")
+            run.assert_called_with("cmux", "send-key", "--surface", SURFACE, "enter")
+
+    def test_queued_wake_never_submits_a_draft_dialog_partial_or_changed_target(self):
+        session = replace(self.session, pid=42, state="idle")
+        draft = {**INPUT, "state": "draft", "blocks_typing": True}
+        for before, after, screen, new_pid in (
+            (draft, draft, "› private", 42),
+            ({**INPUT, "state": "dialog"}, draft, "› ", 42),
+            (INPUT, draft, "› Check your", 42),
+            (INPUT, draft, "› Check your cmux inbox.\n  another line", 42),
+            (INPUT, draft, "› Check your cmux inbox. something else", 42),
+            (INPUT, draft, "› Check your cmux inbox.", 55),
+            (INPUT, {**draft, "waiting_on_human": True}, "› Check your cmux inbox.", 42),
+        ):
+            with (
+                self.subTest(before=before, screen=screen, new_pid=new_pid),
+                patch.object(cmux, "discover", return_value=[session]),
+                patch.object(cmux, "foreground_pid", side_effect=[42, new_pid]),
+                patch.object(cmux, "input_state", side_effect=[before, after]),
+                patch.object(cmux, "outgoing", return_value={"state": "queued"}),
+                patch.object(cmux, "run", side_effect=["› ", "OK", screen]) as run,
+                patch.object(cmux.time, "sleep"),
+            ):
+                result = cmux.confirm(session, UID)
+                self.assertEqual(result["delivery"], "queued")
+                self.assertIn("Not delivered", result["delivery_note"])
+                self.assertNotIn("private", result["delivery_note"])
+                self.assertNotIn("send-key", [c.args[1] for c in run.call_args_list])
+                if before != INPUT:
+                    run.assert_not_called()
+
+    def test_delivery_never_relies_on_optimistic_helper_text(self):
+        session = replace(self.session, agent="claude")
+        with (
+            patch.object(cmux, "input_state", return_value=INPUT),
+            patch.object(cmux.shutil, "which", return_value="/bin/agent-msg"),
+            patch.object(cmux, "run", return_value="sent 12345678 to agent: it was nudged") as run,
+            patch.object(
+                cmux,
+                "outgoing",
+                side_effect=[{"state": "failed"}, cmux.InboxUnavailable(), {"state": "delivered"}],
+            ),
+        ):
+            for expected in ("failed", "unknown", "delivered"):
+                result = cmux.message(session, "Message")
+                self.assertEqual(result["delivery"], expected)
+                self.assertEqual(result["message_id"], "12345678")
+            self.assertEqual(run.call_count, 3)
+
+    def test_launch_detects_blocker_before_registration_without_exposing_output(self):
+        def rpc(method, **params):
+            if method == "system.ping":
+                return {"pong": True}
+            if method == "workspace.create":
+                Path(shlex.split(params["initial_command"])[-1]).unlink()
+                return {"surface_id": SURFACE, "workspace_id": WORKSPACE}
+            return {**INPUT, "workspace_id": WORKSPACE, "state": "dialog"}
+
+        with (
+            patch.object(cmux, "rpc", side_effect=rpc),
+            patch.object(cmux.time, "monotonic", side_effect=[0, 16]),
+            patch.object(cmux, "run", return_value="Do you trust this folder?\nprivate example"),
+            patch.object(self.hub.direct, "spawn") as direct,
+        ):
+            result = self.hub.spawn("project", "claude", "test")
+            self.assertEqual(result["startup"], "agent_started")
+            self.assertEqual(result["state"], "needs_input")
+            self.assertEqual(result["waiting_for"], "workspace trust")
+            self.assertEqual(result["task_status"], "unconfirmed")
+            self.assertNotIn("private example", str(result))
+            self.assertIsNone(result["launch_id"])
+            direct.assert_not_called()
+
+    def test_launch_uses_matching_foreground_agent_before_hooks_are_ready(self):
+        current = replace(self.session, pid=42)
+        with (
+            patch.object(
+                cmux,
+                "rpc",
+                side_effect=[
+                    {"pong": True},
+                    INPUT,
+                    {**INPUT, "agent": False},
+                    {**INPUT, "agent": False},
+                ],
+            ),
+            patch.object(cmux, "discover", return_value=[current]),
+            patch.object(cmux, "foreground_pid", return_value=42),
+        ):
+            launch = self.hub.spawn("project", "codex", "task")
+            self.assertEqual(launch["launch_id"], current.id)
 
     def test_minimal_path_finds_cli_and_preserves_socket_override(self):
         program = self.home / ".local/bin/cmux"
@@ -624,14 +757,16 @@ class AgentTests(unittest.TestCase):
         ):
             self.assertEqual(cmux.external_inbox(create=False), {})
             rpc.assert_not_called()
-            cmux.message(self.session, "one")
+            with patch.object(cmux, "outgoing", return_value={"state": "delivered"}):
+                cmux.message(replace(self.session, agent="claude"), "one")
             rpc.assert_called_once_with(
                 "workspace.create", title="Agent Remote MCP Inbox", cwd=str(self.home), focus=False
             )
-            cmd.assert_called_once_with("agent-msg", UID, "-", stdin="one", extra_env=address)
+            cmd.assert_called_once_with("agent-msg", SURFACE, "-", stdin="one", extra_env=address)
             helper.return_value = None
             cmd.return_value = json.dumps({"id": UID, "recipient_surface_id": SURFACE})
-            cmux.message(self.session, "two")
+            with patch.object(cmux, "outgoing", return_value={"state": "read"}):
+                cmux.message(self.session, "two")
             rpc.assert_called_with("surface.input_state", surface_id=SENDER)
             self.assertEqual(cmd.call_args.kwargs["extra_env"], address)
             self.assertNotIn("CMUX_SURFACE_ID", os.environ)
@@ -684,6 +819,7 @@ class AgentTests(unittest.TestCase):
     def test_native_message_when_helper_is_absent(self):
         payload = "follow up"
         with (
+            patch.object(cmux, "outgoing", return_value={"state": "delivered"}),
             patch("agent_remote_mcp.cmux.shutil.which", return_value=None),
             patch("agent_remote_mcp.cmux.rpc", return_value=INPUT),
             patch(
@@ -834,7 +970,8 @@ class AgentTests(unittest.TestCase):
                 run.side_effect = [ps, "answer", ps]
                 self.assertEqual(cmux.screen(session), "answer")
                 run.side_effect = [ps, json.dumps({"recipient_surface_id": SURFACE, "id": UID})]
-                receipt = self.hub.send(session.id, "hello")
+                with patch.object(cmux, "outgoing", return_value={"state": "delivered"}):
+                    receipt = self.hub.send(session.id, "hello")
                 self.assertEqual(receipt["message_id"], UID[:8])
                 run.assert_called_with(
                     "cmux",

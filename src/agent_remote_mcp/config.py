@@ -27,6 +27,27 @@ def private_config[T: BaseModel](name: str, schema: type[T]) -> T | None:
             raise ValueError(f"Invalid {name} configuration at {path}.") from None
 
 
+class Helpers(BaseModel, extra="forbid"):
+    computer_use: StrictBool = True
+    prefer_claude_chrome: StrictBool = True
+
+    def instructions(self) -> str:
+        guide = (
+            "Try normal delivery first. If blocked, use the active terminal adapter's safe input "
+            "path if available (cmux or Herdr). No tmux is required. Never resend a queued task, "
+            "submit a draft or answer a menu on the user's behalf."
+        )
+        if self.computer_use:
+            guide += (
+                " If the user is away and these paths cannot unblock the session, use an existing "
+                "helper with computer use or start one with spawn_agent only within the user's "
+                "authorization. Verify screen access first. Never bypass local approvals or sign-in."
+            )
+            if self.prefer_claude_chrome:
+                guide += " For browser work prefer a Claude agent with Chrome integration when available."
+        return guide
+
+
 class SpawnOptions(BaseModel, extra="forbid"):
     extra_args: tuple[str, ...] = ()
     skip_permissions: StrictBool = False

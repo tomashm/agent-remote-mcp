@@ -218,8 +218,25 @@ class ExistingTests(unittest.TestCase):
             self.assertEqual(rows[0]["id"], self.native.id)
             self.assertTrue(hub.read(self.native.id, 1, True, None)["screen"])
             self.assertIn("visible", read.call_args.args)
+            read.return_value = "❯ unfinished input"
+            with self.assertRaisesRegex(ValueError, "Not delivered"):
+                hub.send(self.native.id, "wait")
+            self.assertFalse(any(c.args[:2] == ("agent", "prompt") for c in call.call_args_list))
+            read.return_value = "❯ "
             hub.send(self.native.id, "--hello")
-            call.assert_called_with("agent", "prompt", "w2:p1", " --hello")
+            call.assert_called_with(
+                "agent",
+                "prompt",
+                "w2:p1",
+                " --hello",
+                "--wait",
+                "--until",
+                "working",
+                "--until",
+                "blocked",
+                "--timeout",
+                "5500",
+            )
             row["agent_status"] = "blocked"
             with self.assertRaises(ValueError):
                 hub.send(self.native.id, "cannot approve")
@@ -294,9 +311,27 @@ class ExistingTests(unittest.TestCase):
             self.assertEqual(listed["id"], sid)
             self.assertEqual(hub.read(sid, 2, True, None)["screen"], "progress")
             self.assertTrue(all("visible" in c.args for c in screen.call_args_list))
+            screen.return_value = "› "
             hub.send(sid, "continue")
             invoke.assert_called_with("agent", "prompt", "w2:p1", "continue")
             self.assertFalse(hub.direct.jobs)
+
+    def test_herdr_checks_activity_without_retrying_a_stalled_submission(self):
+        session = replace(self.native, terminal=Terminal("herdr", "pane", "work", True))
+        with (
+            patch.object(herdr, "discover", return_value=[session]),
+            patch.object(herdr, "run", return_value="❯ "),
+            patch.object(herdr, "command") as call,
+        ):
+            call.return_value = {"agent": {"pane_id": "pane", "agent_status": "working"}}
+            result = herdr.message(session, "hello")
+            self.assertIn("observed new activity", result["delivery_note"])
+            self.assertIn("--wait", call.call_args.args)
+            call.reset_mock()
+            call.side_effect = ValueError("timeout")
+            with self.assertRaisesRegex(ValueError, "Delivery unconfirmed"):
+                herdr.message(session, "another")
+            self.assertEqual(call.call_count, 1)
 
     def test_herdr_only_falls_back_before_workspace_creation(self):
         hub = Sessions(self.roots, "herdr")
@@ -310,9 +345,35 @@ class ExistingTests(unittest.TestCase):
             direct.assert_called_once_with(self.root, "claude", "test")
             direct.reset_mock()
             started = {**self.herdr, "name": "claude-abc"}
+            invoke.side_effect = [
+                {"workspaces": []},
+                {"root_pane": self.herdr},
+                ValueError("startup blocked"),
+                {
+                    "agent": {
+                        k: v
+                        for k, v in (started | {"agent_status": "blocked"}).items()
+                        if k != "name"
+                    }
+                },
+            ]
+            with patch.object(herdr, "run", return_value="Please sign in to continue"):
+                result = hub.spawn("sample", "claude", "test")
+            self.assertEqual(result["waiting_for"], "sign-in")
+            self.assertEqual(result["task_status"], "not_submitted")
+            invoke.assert_called_with("agent", "get", self.herdr["pane_id"])
+            for change in [{"agent_status": "blocked"}, {"interactive_ready": False}]:
+                invoke.side_effect = [
+                    {"workspaces": []},
+                    {"root_pane": self.herdr},
+                    {"agent": started | change},
+                ]
+                with patch.object(herdr, "run", return_value="Choose your theme"):
+                    result = hub.spawn("sample", "claude", "test")
+                self.assertEqual(result["startup"], "agent_started")
+                self.assertEqual(result["waiting_for"], "theme selection")
+                self.assertEqual(result["task_status"], "not_submitted")
             for change in [
-                {"agent_status": "blocked"},
-                {"interactive_ready": False},
                 {"terminal_id": "term_other"},
                 {"cwd": str(self.home)},
                 {"agent": "codex"},
@@ -334,8 +395,9 @@ class ExistingTests(unittest.TestCase):
                 {"agent": started},
                 ValueError("lost receipt"),
             ]
-            with self.assertRaisesRegex(ValueError, "retrying"):
-                hub.spawn("sample", "claude", "test")
+            result = hub.spawn("sample", "claude", "test")
+            self.assertEqual(result["task_status"], "unconfirmed")
+            self.assertIsNone(result["launch_id"])
             direct.assert_not_called()
 
     def test_herdr_rejects_blocked_unready_or_own_terminal(self):

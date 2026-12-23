@@ -37,13 +37,15 @@ The server uses background turns in native mode or when it cannot reach the sele
 | Codex | `codex exec --json` and `exec resume` | The [local app server](https://developers.openai.com/codex/app-server/) supplies loaded threads, replies and interrupts. Messages go through `codex queue`. Standalone terminals can report state through hooks or use an adapter. |
 | agy | Native JSON streams and `--conversation` | Optional hooks report state and transcript paths. A terminal adapter can send or interrupt. |
 
-Agent Remote MCP checks the live target before sending. Once it requests a workspace, it never resubmits the task automatically. If the launch times out, check the terminal for local prompts and [check session status before retrying](troubleshooting.md#sessions-or-tools-are-missing).
+Agent Remote MCP checks the live target before sending. Once it requests a workspace, it never resubmits the task automatically. Check `startup` for `workspace_created`, `agent_started` or `registered`. If `launch_id` is null, check `list_sessions` for the new workspace. A missing ID can mean that a hook is still starting.
+
+`waiting_for` identifies recognizable prompts such as workspace trust or sign-in without returning the screen. Check `task_status` before continuing. When it is `not_submitted`, the new agent still needs its task after setup. If it is `unconfirmed`, check for activity before sending anything. [Troubleshoot missing sessions](troubleshooting.md#sessions-or-tools-are-missing).
 
 ## cmux
 
 You can run `--adapter cmux` from a regular terminal or a launchd job. The server checks common CLI install locations and lets cmux discover its socket, respecting `CMUX_SOCKET_PATH` and your socket access settings. Run `agent-remote doctor --adapter cmux` in the same environment to check connectivity.
 
-cmux uses `agent-msg` when available and falls back to `cmux agent message` when the helper is absent. Delivery depends on the receiving agent's hooks. See [optional hook setup](hooks.md).
+cmux queues the message once in the recipient's inbox. It can use `agent-msg` for Claude. The server checks the receipt against both surfaces and the message ID. If an idle foreground agent has not picked up the message, the server can paste a short wake-up. Before pressing Enter it rechecks the agent, prompt and queue. A draft, a dialog or an incomplete paste stops the wake-up. Delivery depends on [the receiving agent's hooks](hooks.md).
 
 If cmux loses track of a restored agent, the server checks the foreground process before allowing screen reads and inbox messages. The agent may read a queued message on its next turn. Slash commands, wake-up keystrokes and terminal interrupts require live cmux tracking.
 
@@ -53,6 +55,6 @@ Outside cmux, the first message to a cmux session opens an unfocused workspace n
 
 ## Herdr
 
-Herdr uses `agent start` in the new workspace and `agent prompt` for the task and follow-ups. It accepts messages while an agent is working if the terminal is ready for input. A blocked prompt needs local attention. Herdr has no cmux inbox, so use the session ID alone to wait for a reply or request a notification.
+Herdr uses `agent start` in the new workspace and `agent prompt` for the task and follow-ups. On idle agents, it waits for activity after submission. An already working agent can finish an earlier task, so check the reply before assuming pickup. Herdr has no cmux inbox. Use the session ID alone to wait for a reply or request a notification.
 
 [Spawn flags](spawn.md) · [MCP tools](tools.md) · [Troubleshooting](troubleshooting.md)

@@ -124,7 +124,11 @@ def message(session: Live, text: str) -> dict:
         f"--message={text}",
         cwd=session.cwd,
     )
-    return {"session_id": session.id, "delivery": "queued"}
+    return {
+        "session_id": session.id,
+        "delivery": "queued",
+        "delivery_note": "Queued in Codex. Delivery is unconfirmed. Check the next reply before resending.",
+    }
 
 
 def interrupt(session: Live) -> dict:

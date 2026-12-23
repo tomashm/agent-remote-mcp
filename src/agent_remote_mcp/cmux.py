@@ -20,10 +20,12 @@ from .backend import (
     AGENTS,
     Agent,
     Live,
+    Startup,
     State,
     Terminal,
     choice_visible,
     project_root,
+    startup_prompt,
     timestamp,
     uuid,
     visible_prompt,
@@ -65,7 +67,7 @@ def launch_root(session: Live, roots: dict[str, Path], native: Sequence[Live] = 
 
 def spawn(
     root: Path, agent: Agent, task: str, extra_args: tuple[str, ...], roots: dict[str, Path]
-) -> Live | None:
+) -> Live | Startup | None:
     """Only fall back before submitting a workspace creation request."""
     try:
         if rpc("system.ping").get("pong") is not True:
@@ -105,20 +107,48 @@ def spawn(
         while time.monotonic() < deadline:
             try:
                 row = next((s for s in discover() if target(s) == surface), None)
-                if row and input_state(row).get("agent"):
+                if row and confirmed_agent(row, input_state(row)):
                     break
             except (OSError, ValueError, KeyError):
                 # The terminal can be visible before its agent hooks register.
                 pass
             time.sleep(0.4)
         else:
-            raise ValueError(
-                "Agent not registered. Check the new cmux workspace for local prompts "
-                "and list sessions before retrying."
-            )
+            # A startup prompt may appear before the first session hook.
+            return startup(workspace, agent, root, not payload.exists())
     if row.agent != agent or (row.cwd != root and launch_root(row, roots) != root):
         raise ValueError("Unexpected agent or project. Check cmux before retrying.")
     return replace(row, cwd=root)
+
+
+def startup(workspace: dict, agent: Agent, root: Path, launched: bool) -> Startup:
+    surface = workspace["surface_id"]
+    name = f"{root.name} · {agent}"
+    reason = None
+    started = False
+    with suppress(OSError, ValueError, KeyError, TypeError):
+        info = rpc("surface.input_state", surface_id=surface)
+        if (
+            info.get("terminal")
+            and info.get("surface_id") == surface
+            and workspace.get("workspace_id")
+            and info.get("workspace_id") == workspace["workspace_id"]
+        ):
+            started = launched and bool(info.get("agent"))
+            if dialog(info):
+                reason = "local input"
+            if launched and not started:
+                started = any(
+                    foreground_pid(tab.get("tty"), agent) is not None
+                    for ws in workspaces()
+                    if ws["id"] == workspace["workspace_id"]
+                    for pane in ws["panes"]
+                    for tab in pane["surfaces"]
+                    if tab["id"] == surface
+                )
+            viewport = run("cmux", "read-screen", "--surface", surface)
+            reason = startup_prompt(viewport) or reason
+    return Startup(name, started, reason, "unconfirmed" if launched else "not_submitted")
 
 
 def external_inbox(*, create: bool) -> dict[str, str]:
@@ -351,12 +381,16 @@ def confirmed_agent(session: Live, info: dict) -> bool:
     )
 
 
-def waiting(session: Live, info: dict) -> bool:
-    if (
+def dialog(info: dict) -> bool:
+    return bool(
         info.get("waiting_on_human")
         or info.get("lifecycle") == "needsInput"
         or info.get("state") in ("dialog", "menu", "choice", "selection")
-    ):
+    )
+
+
+def waiting(session: Live, info: dict) -> bool:
+    if dialog(info):
         return True
     if (
         session.state in ("idle", "unknown")
@@ -491,52 +525,173 @@ def slash_command(session: Live, text: str) -> str | None:
     return None
 
 
+def inbox(surface: str) -> list[dict]:
+    try:
+        return cmux("agent", "inbox", "--json", "--surface", surface, "--limit", "100")["messages"]
+    except (OSError, ValueError, KeyError) as exc:
+        raise InboxUnavailable("Cannot read the cmux inbox.") from exc
+
+
+def outgoing(session: Live, message_id: str) -> dict:
+    """Match the recipient, original ID and local return address before trusting any state."""
+    surface = target(session)
+    sender = os.environ.get("CMUX_SURFACE_ID")
+    if not sender:
+        try:
+            sender = external_inbox(create=False).get("CMUX_SURFACE_ID")
+        except (OSError, ValueError) as exc:
+            raise InboxUnavailable("Cannot read the cmux return address.") from exc
+    if not sender:
+        raise InboxUnavailable("No cmux return address for this message.")
+    matches = [
+        row
+        for row in inbox(surface)
+        if row.get("recipient_surface_id") == surface
+        and row["id"].lower().startswith(message_id.lower())
+    ]
+    if len(matches) > 1:
+        raise ValueError("Multiple outgoing messages have this ID prefix.")
+    if matches and not matches[0].get("sender_surface_id"):
+        raise InboxUnavailable("This message has no cmux return address.")
+    if not matches or matches[0]["sender_surface_id"] != sender:
+        raise ValueError("No matching outgoing message in this terminal's recent inbox.")
+    return matches[0]
+
+
+def wake(session: Live, message_id: str) -> str:
+    """Submit a wake-up only on the same idle agent. Never paste the message twice."""
+    surface = target(session)
+    nudge = "Check your cmux inbox."
+
+    def check() -> dict:
+        current = next((s for s in discover() if target(s) == surface), None)
+        if (
+            not current
+            or current.id != session.id
+            or not current.terminal
+            or current.cwd != session.cwd
+            or current.pid != session.pid
+            or not current.pid
+            or current.state != "idle"
+            or not current.can_send
+            or foreground_pid(current.terminal.tty, current.agent) != current.pid
+        ):
+            raise ValueError("Cannot verify the idle agent.")
+        info = input_state(current)
+        if not info.get("agent") or dialog(info):
+            raise ValueError("The terminal is blocked.")
+        return info
+
+    info = check()
+    if info.get("blocks_typing") or not prompt_empty(session, info):
+        return "A draft or blocked prompt prevents a safe wake-up."
+    if choice_visible(run("cmux", "read-screen", "--surface", surface)):
+        return "A terminal selection needs attention."
+    if outgoing(session, message_id)["state"] != "queued":
+        return ""
+    run("cmux", "send", "--surface", surface, "--paste", "--", nudge)
+    time.sleep(0.35)
+    info = check()
+    viewport = run("cmux", "read-screen", "--surface", surface)
+    draft = info.get("state") == "draft" and info.get("draft_length", len(nudge)) == len(nudge)
+    untracked = session.agent == "agy" and info.get("state") == "unknown"
+    # Some integrations report only the first line of a multiline draft.
+    after = viewport.rpartition(nudge)[2].splitlines()
+    if (
+        not (draft or untracked)
+        or visible_prompt(session.agent, viewport) != nudge
+        or (len(after) > 1 and after[1].strip() and not after[1].strip().startswith("─"))
+        or choice_visible(viewport)
+    ):
+        return "The wake-up text was incomplete or edited. Enter was withheld."
+    if outgoing(session, message_id)["state"] != "queued":
+        return ""
+    run("cmux", "send-key", "--surface", surface, "enter")
+    return "Wake-up sent. Pickup is still pending."
+
+
+def confirm(session: Live, message_id: str) -> dict:
+    receipt = {"session_id": session.id, "message_id": message_id[:8]}
+    reason = "The agent has not picked up the message."
+    for attempt in range(8):
+        try:
+            state = outgoing(session, message_id)["state"]
+        except (OSError, ValueError, KeyError, TypeError):
+            state = "unknown"
+        if state in ("read", "delivered"):
+            return {**receipt, "delivery": state}
+        if state == "failed":
+            return {
+                **receipt,
+                "delivery": "failed",
+                "delivery_note": "Not delivered. cmux reported failure.",
+            }
+        if state != "queued":
+            return {
+                **receipt,
+                "delivery": "unknown",
+                "delivery_note": "Delivery unconfirmed. Check the inbox before retrying.",
+            }
+        if attempt == 2 and session.pid:
+            try:
+                reason = wake(session, message_id) or reason
+            except (OSError, ValueError, KeyError, TypeError):
+                reason = "Could not confirm a safe wake-up on this terminal."
+        if attempt < 7:
+            time.sleep(0.25)
+    return {
+        **receipt,
+        "delivery": "queued",
+        "delivery_note": f"Not delivered yet. {reason} Check this message ID before resending.",
+    }
+
+
 def message(session: Live, text: str) -> dict:
     if not text.strip() or "\0" in text:
         raise ValueError("A nonempty text message is required.")
-    if target(session) == os.environ.get("CMUX_SURFACE_ID"):
+    surface = target(session)
+    if surface == os.environ.get("CMUX_SURFACE_ID"):
         raise ValueError("Cannot message the session hosting this server.")
-    # A resumed conversation can be registered on more than one surface.
-    address = session.uid
     if session.pid:
-        matches = [r for r in discover() if r.id == session.id]
-        current = next((r for r in matches if target(r) == target(session)), None)
-        if current is None or current.pid not in (None, session.pid):
-            raise ValueError("The live terminal changed. Refresh list_sessions.")
-        if len(matches) > 1:
-            if current.pid is None:
-                raise ValueError("Cannot identify a unique process for this conversation.")
-            address = target(session)
+        current = next((r for r in discover() if target(r) == surface), None)
+        if current is None or current.id != session.id or current.pid != session.pid:
+            raise ValueError("Not delivered. The live terminal changed. Refresh list_sessions.")
     info = input_state(session)
     if not confirmed_agent(session, info) or waiting(session, info):
-        raise ValueError("cmux cannot confirm an agent ready for a message.")
+        raise ValueError("Not delivered. cmux cannot confirm an agent ready for a message.")
     sender = None if os.environ.get("CMUX_SURFACE_ID") else external_inbox(create=True)
-    # The helper can type a wake-up prompt. Untracked agents get inbox delivery only.
-    if not info.get("agent") or not shutil.which("agent-msg", path=cmux_path()):
-        raw = run(
-            "cmux",
-            "agent",
-            "message",
-            target(session),
-            "--json",
-            "--",
-            "-",
-            stdin=text,
-            extra_env=sender,
-        )
-        receipt = json.loads(raw)
-        if receipt.get("recipient_surface_id") != target(session) or not receipt.get("id"):
-            raise ValueError("Delivery unconfirmed. Check the session before sending again.")
-        return {
-            "session_id": session.id,
-            "message_id": receipt["id"][:8],
-            "delivery": "Queued in cmux. The agent may read it on its next turn.",
-        }
-    result = run("agent-msg", address, "-", stdin=text, extra_env=sender).strip()
-    match = re.fullmatch(r"sent ([a-fA-F0-9]{8}) to (.+?): (.+)", result)
-    if not match:
-        raise ValueError("Delivery unconfirmed. Check the session before sending again.")
-    return {"session_id": session.id, "message_id": match[1], "delivery": match[3]}
+    # Let Claude's hooks wake it. For CLIs that need typing, control the wake-up here
+    # so we can recheck the complete draft before committing any input.
+    try:
+        if (
+            session.agent == "claude"
+            and info.get("agent")
+            and shutil.which("agent-msg", path=cmux_path())
+        ):
+            result = run("agent-msg", surface, "-", stdin=text, extra_env=sender).strip()
+            match = re.fullmatch(r"sent ([a-fA-F0-9]{8}) to (.+?): (.+)", result)
+            if not match:
+                raise ValueError
+            message_id = match[1]
+        else:
+            raw = run(
+                "cmux",
+                "agent",
+                "message",
+                surface,
+                "--json",
+                "--",
+                "-",
+                stdin=text,
+                extra_env=sender,
+            )
+            receipt = json.loads(raw)
+            if receipt.get("recipient_surface_id") != surface or not uuid(receipt.get("id")):
+                raise ValueError
+            message_id = receipt["id"]
+    except (ValueError, OSError, AttributeError) as exc:
+        raise ValueError("Delivery unconfirmed. Check the session before sending again.") from exc
+    return confirm(session, message_id)
 
 
 def reply_time(created: object) -> str | None:
@@ -554,38 +709,8 @@ def delivery(session: Live, message_id: str) -> dict:
     """Only expose replies to this server's message in the specified session."""
     if not session.terminal or session.terminal.adapter != "cmux":
         raise InboxUnavailable("This session has no cmux terminal.")
-    sender = os.environ.get("CMUX_SURFACE_ID")
-    if not sender:
-        try:
-            sender = external_inbox(create=False).get("CMUX_SURFACE_ID")
-        except (OSError, ValueError) as exc:
-            raise InboxUnavailable("Cannot read the cmux return address.") from exc
-    if not sender:
-        raise InboxUnavailable("No cmux return address for this message.")
-
-    def inbox(surface: str) -> list[dict]:
-        try:
-            return cmux("agent", "inbox", "--json", "--surface", surface, "--limit", "100")[
-                "messages"
-            ]
-        except (OSError, ValueError, KeyError) as exc:
-            raise InboxUnavailable("Cannot read the cmux inbox.") from exc
-
-    matches = [
-        row
-        for row in inbox(target(session))
-        if row.get("recipient_surface_id") == target(session)
-        and row["id"][:8].lower() == message_id.lower()
-    ]
-    if not matches:
-        raise ValueError("No matching outgoing message in this terminal's recent inbox.")
-    if len(matches) != 1:
-        raise ValueError("Multiple outgoing messages have this ID prefix.")
-    original = matches[0]
-    if not original.get("sender_surface_id"):
-        raise InboxUnavailable("This message has no cmux return address.")
-    if original["sender_surface_id"] != sender:
-        raise ValueError("No matching outgoing message in this terminal's recent inbox.")
+    original = outgoing(session, message_id)
+    sender = original["sender_surface_id"]
     responses = [
         {"time": reply_time(row.get("created_at")), "text": row["body"][:3000]}
         for row in inbox(sender)

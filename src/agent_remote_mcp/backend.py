@@ -80,6 +80,60 @@ def timestamp(seconds: float | None = None) -> str:
     return moment.isoformat(timespec="milliseconds")
 
 
+def startup_prompt(viewport: str) -> str | None:
+    """Only report a known prompt category. A new terminal may display credentials."""
+    text = " ".join(viewport.splitlines()[-20:]).casefold()
+    for pattern, reason in (
+        (
+            r"trust (?:the |this |these )?(?:folder|directory|workspace|project|files)|do you trust|quick safety check",
+            "workspace trust",
+        ),
+        (
+            r"sign in (?:to|with)|please (?:sign in|log in)|login method|enter (?:your |the )?(?:api key|authentication code)|open (?:this|the following) url",
+            "sign-in",
+        ),
+        (r"choose (?:a |your )?(?:theme|color)|select (?:a |your )?theme", "theme selection"),
+        (r"update (?:available|now)|new version available", "update choice"),
+        (
+            r"bypass permissions|skip permissions|allow .* to run|permission required|do you want to proceed",
+            "permission confirmation",
+        ),
+        (r"press enter to (?:continue|confirm)|\[y/n\]", "local confirmation"),
+    ):
+        if re.search(pattern, text):
+            return reason
+    return "terminal choice" if choice_visible(viewport) else None
+
+
+@dataclass(frozen=True)
+class Startup:
+    """A workspace exists but there is no verified session ID to control yet."""
+
+    workspace: str
+    started: bool
+    waiting_for: str | None
+    task_status: Literal["not_submitted", "submitted", "unconfirmed"]
+
+    def summary(self, agent: Agent, project: str) -> dict:
+        return {
+            "id": None,
+            "launch_id": None,
+            "agent": agent,
+            "project": project,
+            "workspace": self.workspace,
+            "title": f"{project} · {agent}",
+            "directory": ".",
+            "state": "needs_input" if self.waiting_for else "unknown",
+            "updated": timestamp(),
+            "can_send": False,
+            "can_interrupt": False,
+            "has_screen": False,
+            "startup": "agent_started" if self.started else "workspace_created",
+            "waiting_for": self.waiting_for or "session registration",
+            "task_status": self.task_status,
+        }
+
+
 @dataclass(frozen=True)
 class Terminal:
     adapter: Adapter

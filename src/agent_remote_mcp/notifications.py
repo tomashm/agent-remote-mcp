@@ -62,7 +62,7 @@ class Config(BaseModel, extra="forbid"):
     notify_on_attention: StrictBool = False
     notify_on_completion: StrictBool = False
     notify_on_delivery: StrictBool = False
-    auto_wake: StrictBool = False
+    auto_wake: StrictBool = True
     notifiers: list[Destination] = Field(min_length=1)
 
     @field_validator("notifiers")
@@ -157,8 +157,23 @@ def alert(details: dict) -> tuple[str, str]:
 class Watch:
     working: bool = False
     misses: int = 0
+    previous: dict | None = None
+    pending: dict | None = None
+    attempts: int = 0
 
     def observe(self, details: dict) -> None:
+        replies = details.get("replies")
+        if replies and replies[-1].get("source") != "terminal":
+            latest = replies[-1]
+            if (
+                self.previous is not None
+                and latest != self.previous
+                and not details.get("delivery")
+            ):
+                self.working = True
+            self.previous = latest
+        elif self.previous is None:
+            self.previous = {}
         if details.get("one_shot") or (
             details["state"] == "working" and details.get("delivery") in (None, "delivered", "read")
         ):
@@ -173,6 +188,7 @@ class Notifications:
             (d for d in config.notifiers if isinstance(d, Command) and d.allow_manual), None
         )
         self.watches: dict[tuple[str, str | None], Watch] = {}
+        self.started: dict[str, float] = {}
         self.needs_input: set[str] = set()
         self.attention_check: Callable[[set[str]], None] | None = None
         self.record: Callable[[str, str, str, str], None] | None = None
@@ -203,12 +219,30 @@ class Notifications:
         print(f"{timestamp()} notify_user completed", file=sys.stderr, flush=True)
         return {"command_completed": True}
 
+    def remember_start(self, session_id: str) -> None:
+        """Bridge the interval between a launch receipt and the client's watch request."""
+        now = time.monotonic()
+        with self.lock:
+            self.started = {sid: at for sid, at in self.started.items() if now - at < 120}
+            self.started[session_id] = now
+
     def watch(self, session_id: str, message_id: str | None) -> dict:
         key = (session_id, message_id.lower() if message_id else None)
         details = self.backend.read(session_id, 1, False, message_id)
         with self.lock:
-            self.watches.setdefault(key, Watch()).observe(details)
-        return {"session_id": session_id, "message_id": message_id, "watching": True}
+            if self.stopped.is_set():
+                raise ValueError("Notifications are shutting down.")
+            watch = self.watches.setdefault(key, Watch())
+            if not message_id and session_id in self.started:
+                watch.working |= time.monotonic() - self.started.pop(session_id) < 120
+            watch.observe(details)
+        return {
+            "session_id": session_id,
+            "message_id": message_id,
+            "watching": True,
+            "notification_hint": "User alert armed until server shutdown. No automatic client "
+            "notification. Use wait_for_session or wait_for_events for a spoken update.",
+        }
 
     def run(self) -> None:
         while not self.stopped.wait(3):
@@ -229,6 +263,9 @@ class Notifications:
             if self.stopped.is_set():
                 return
             session_id, message_id = key
+            if watch.pending is not None:
+                self.finish(key, watch, sent)
+                continue
             try:
                 details = self.backend.read(session_id, 1, False, message_id)
             except (OSError, ValueError, KeyError, TypeError):
@@ -246,11 +283,12 @@ class Notifications:
             answered = details.get("direct_replies") or details.get("delivery") == "failed"
             if not answered and not finished:
                 continue
-            with self.lock:
-                self.watches.pop(key, None)
-            if answered or state != "interrupted":
-                self.deliver(details)
-                sent.add(session_id)
+            if not answered and state == "interrupted":
+                with self.lock:
+                    self.watches.pop(key, None)
+                continue
+            watch.pending = details
+            self.finish(key, watch, sent)
         if self.config.notify_on_input and not self.stopped.is_set():
             sessions, warnings = self.backend.list_sessions(False)
             current = {s["id"] for s in sessions if s["state"] == "needs_input"}
@@ -278,11 +316,22 @@ class Notifications:
             self.next_check = time.monotonic() + (3 if active else 30)
             self.attention_check(sent)
 
-    def deliver(self, details: dict) -> None:
+    def finish(self, key: tuple[str, str | None], watch: Watch, sent: set[str]) -> None:
+        # Retry the exact result even if the session disappears or starts a new turn.
+        assert watch.pending is not None
+        sent.add(key[0])
+        watch.attempts += 1
+        if self.deliver(watch.pending) or watch.attempts >= 3:
+            with self.lock:
+                self.watches.pop(key, None)
+
+    def deliver(self, details: dict) -> bool:
         title, message = alert(details)
+        if not self.broadcast(title, message):
+            return False
         if self.record and details.get("project"):
             self.record(details["project"], details["id"], "notification", message)
-        self.broadcast(title, message)
+        return True
 
     def broadcast(self, title: str, message: str) -> bool:
         delivered = False

@@ -109,6 +109,41 @@ class SubmissionTests(unittest.TestCase):
         self.content = self.enterContext(patch.object(composer, "read", return_value=""))
         self.info = cmux.input_state(self.session)
 
+    def test_resumed_codex_can_only_receive_a_verified_inbox_nudge(self):
+        session = replace(self.session, state="unknown")
+        self.live.return_value = [session]
+        self.raw.update(agent=False, state="empty", lifecycle="unknown", blocks_typing=False)
+        self.invoke.return_value = "Command Center │ › " + HINT
+        self.assertIsNone(cmux.wake_blocker(session))
+        with self.assertRaises(ValueError):
+            cmux.submit_codex(session, self.raw, "original task", "ticket")
+        with patch.object(cmux, "outgoing", return_value={"state": "queued"}):
+            self.content.side_effect = ["", WAKE, ""]
+            self.assertIn("Wake-up sent", cmux.wake(session, "ticket"))
+        self.assertEqual(
+            [c.args[-1] for c in self.invoke.call_args_list if c.args[1].startswith("send")],
+            [WAKE, "enter"],
+        )
+
+    def test_untracked_codex_requires_identity_idle_grid_and_a_queued_message(self):
+        session = replace(self.session, state="unknown")
+        self.live.return_value = [session]
+        self.raw.update(agent=False, state="empty", lifecycle="unknown", blocks_typing=False)
+        for view in ("› " + HINT + "\nEsc to interrupt", "Enter to select · Esc to cancel", ""):
+            self.invoke.return_value = view
+            self.assertIsNotNone(cmux.wake_blocker(session))
+        self.invoke.return_value = "› " + HINT
+        with patch.object(cmux, "foreground_pid", return_value=14):
+            self.assertIsNotNone(cmux.wake_blocker(session))
+        with patch.dict(self.raw, state="menu"):
+            self.assertIsNotNone(cmux.wake_blocker(session))
+        self.content.return_value = "draft"
+        self.assertIsNotNone(cmux.wake_blocker(session))
+        self.content.return_value = ""
+        with patch.object(cmux, "outgoing", return_value={"state": "read"}):
+            self.assertFalse(cmux.wake(session, "ticket"))
+        self.assertFalse(any(c.args[1].startswith("send") for c in self.invoke.call_args_list))
+
     def test_discovered_id_matches_uppercase_input_and_mixed_replay(self):
         result = {"surface_id": "pane", "workspace_id": WORKSPACE, "render_grid": frame()}
         with patch.object(composer, "rpc", return_value=result):

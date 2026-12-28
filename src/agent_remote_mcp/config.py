@@ -29,6 +29,7 @@ def private_config[T: BaseModel](name: str, schema: type[T]) -> T | None:
 
 class Helpers(BaseModel, extra="forbid"):
     computer_use: StrictBool = True
+    screen_helpers: tuple[str, ...] = ()
     prefer_claude_chrome: StrictBool = True
     guide_agents: StrictBool = False
     one_shot_minutes: int = Field(default=60, ge=1, le=10080, strict=True)

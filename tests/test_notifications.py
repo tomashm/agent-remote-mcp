@@ -173,6 +173,38 @@ class WatchTests(unittest.TestCase):
         }
         self.read.return_value = self.detail
 
+    def test_fast_completion_before_watch_or_between_polls(self):
+        self.read.return_value = self.detail | {"state": "idle"}
+        self.service.remember_start("one")
+        result = self.service.watch("one", None)
+        self.assertIn("No automatic client", result["notification_hint"])
+        self.service.check()
+        self.send.assert_called_once()
+        self.send.reset_mock()
+        self.service.watch("one", None)
+        self.service.check()
+        self.send.assert_not_called()
+        self.read.return_value["replies"] = [{"source": "terminal", "text": "redraw"}]
+        self.service.check()
+        self.send.assert_not_called()
+        self.read.return_value["replies"] = [{"text": "fast reply"}]
+        self.service.check()
+        self.send.assert_called_once_with(self.config.notifiers[0], "task · idle", "fast reply")
+
+    def test_failed_notification_retries_the_original_result_only(self):
+        self.service.watch("one", None)
+        self.send.side_effect = [OSError("temporary"), None]
+        self.read.return_value = self.detail | {"state": "idle"}
+        with redirect_stderr(StringIO()):
+            self.service.check()
+        self.assertTrue(self.service.watches)
+        self.read.side_effect = AssertionError("Do not switch turns on retry")
+        self.service.check()
+        self.service.check()
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args_list[0], self.send.call_args_list[1])
+        self.assertFalse(self.service.watches)
+
     def test_idle_watch_waits_for_work_and_fires_once(self):
         self.read.return_value = self.detail | {"state": "idle"}
         self.service.watch("one", None)
@@ -357,6 +389,8 @@ class NotificationMCPTests(unittest.IsolatedAsyncioTestCase):
                 "spawn_agent", {"agent": "claude", "task": "test", "project": "project"}
             )
             assert result.structuredContent is not None
+            self.assertIn("session_id=launch_id", result.structuredContent["notification_hint"])
+            self.assertIn("notify_when_done", result.structuredContent["notification_hint"])
             response = await client.call_tool(
                 "notify_when_done", {"session_id": result.structuredContent["launch_id"]}
             )

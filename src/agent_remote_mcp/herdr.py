@@ -106,7 +106,9 @@ def spawn(
             or AGENTS.get(started["agent"].casefold()) != agent
             or Path(started.get("foreground_cwd") or started["cwd"]).resolve() != root
         ):
-            raise ValueError("Herdr could not confirm the new agent.")
+            raise ValueError(
+                "Herdr could not confirm the new agent. Check list_sessions before retrying."
+            )
         if (
             address != name
             or started.get("interactive_ready") is not True
@@ -251,7 +253,10 @@ def message(session: Live, text: str) -> dict:
     ):
         draft = ""
     if choice_visible(view) or draft != "":
-        raise ValueError("Not delivered. Cannot verify an empty Herdr prompt. No input sent.")
+        raise ValueError(
+            "Not delivered. Cannot verify an empty Herdr prompt. No input sent. "
+            "Check read_session with include_screen=true and preserve any draft."
+        )
     pane = checked_pane(session)
     try:
         result = submit(pane, text, wait=session.state == "idle")

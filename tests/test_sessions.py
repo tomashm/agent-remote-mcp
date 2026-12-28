@@ -111,8 +111,12 @@ class ExistingTests(unittest.TestCase):
             rows, _ = hub.list_sessions(False)
             self.assertEqual(len(rows), 1)
             self.assertTrue(rows[0]["has_screen"])
-            with self.assertRaisesRegex(ValueError, "unconfirmed"):
-                hub.send(native.id, "hello")
+            with patch("agent_remote_mcp.cmux.screen", return_value="Esc to interrupt") as screen:
+                receipt = hub.send(native.id, "hello")
+            screen.assert_called_once()
+            self.assertEqual(receipt["delivery"], "unknown")
+            self.assertEqual(receipt["recovery"]["observed_state"], "working")
+            self.assertIn("unconfirmed", receipt["delivery_note"])
             native_send.assert_called_once()
             fallback.assert_not_called()
             hub.interrupt(native.id)
@@ -219,6 +223,10 @@ class ExistingTests(unittest.TestCase):
             self.assertTrue(hub.read(self.native.id, 1, True, None)["screen"])
             self.assertIn("visible", read.call_args.args)
             read.return_value = "❯ unfinished input"
+            detail = hub.read(self.native.id, 1, True, None)
+            self.assertFalse(detail["replies"])
+            self.assertIsNone(detail["screen"])
+            self.assertEqual(detail["recovery"]["needs_user"], "possible draft")
             with self.assertRaisesRegex(ValueError, "Not delivered"):
                 hub.send(self.native.id, "wait")
             self.assertFalse(any(c.args[:2] == ("agent", "prompt") for c in call.call_args_list))

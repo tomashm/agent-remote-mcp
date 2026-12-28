@@ -1,6 +1,6 @@
 # Notifications
 
-Ask “Let me know when the API review finishes.” The server checks every three seconds and sends one alert when it sees a working session become idle, need input or fail. A matching direct reply also triggers a message-specific alert. An idle session must start work first. Watches stop when the server exits.
+Ask “Send me a push when the API review finishes.” With a destination configured, the assistant can register a watch. The server checks about every three seconds and sends an alert when the session becomes idle, needs input or fails. A matching direct reply also triggers a message-specific alert. Watches stop when the server exits.
 
 ## Set up a destination
 
@@ -77,7 +77,7 @@ Keep `notify_on_input = false` for private reminders. If enabled, the existing s
 
 ## Automatic updates
 
-Select any of these options above the first `[[notifiers]]` in the private configuration. Each defaults to false.
+Place these options above the first `[[notifiers]]` in the private configuration. Completion and delivery alerts default to off. Background recovery defaults to on when notifications are enabled. Set `auto_wake = false` to disable background nudges.
 
 ```toml
 notify_on_completion = true
@@ -99,6 +99,8 @@ The client must keep a wait open or poll at conversational pauses. The server ca
 
 ## Follow a session or message
 
-Use `notify_when_done` with the session ID or launch ID. If `send_message` returned a `message_id`, include it to follow that message. Herdr uses the session ID alone.
+Call `notify_when_done(session_id=launch_id)` immediately after spawning. For a message, use the returned `session_id` and any `message_id`. Herdr uses the session ID alone. Check for `watching=true` before reporting that the watch is active. This confirms registration only. If every destination fails, the server tries the same alert up to three times in total.
+
+A session watch can detect a new assistant reply between scans. For a launch observed working, the server also remembers the start for two minutes so a watch can catch a fast finish. An old idle session waits for new work. Terminal redraws never count as replies.
 
 [MCP tools](tools.md) · [Troubleshooting](troubleshooting.md)

@@ -84,7 +84,7 @@ def content(grid: dict) -> str | None:
     return typed
 
 
-def read(surface: str, workspace: str) -> str | None:
+def frame(surface: str, workspace: str) -> dict | None:
     try:
         result = rpc(
             "terminal.replay",
@@ -97,7 +97,15 @@ def read(surface: str, workspace: str) -> str | None:
         if result["surface_id"] == grid["surface_id"] == surface and same_uuid(
             result["workspace_id"], workspace
         ):
-            return content(grid)
+            return grid
     except (ValueError, KeyError, TypeError, AttributeError, OSError, IndexError):
         pass
     return None
+
+
+def read(surface: str, workspace: str) -> str | None:
+    grid = frame(surface, workspace)
+    try:
+        return content(grid) if grid else None
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return None

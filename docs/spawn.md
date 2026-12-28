@@ -20,15 +20,18 @@ Keep secrets out of arguments. The initial task for an interactive cmux session 
 
 ## Delivery fallbacks
 
-The server instructs control clients to try ordinary delivery first, then safe input through the selected terminal adapter if available. No tmux installation is required. If the user is away and the session is still stuck, an authorized assistant can use a helper with computer use. For browser work the default preference is Claude with Chrome integration when available. The assistant must preserve drafts, approvals and local authentication.
+For unknown state or uncertain delivery, the server checks the bound terminal. If the first view fails, it tries the cmux render grid or Herdr ANSI view for diagnostics. These alternate views stay local. A resumed Codex session without lifecycle tracking can receive a fixed inbox nudge only after the server verifies the queued message, foreground process, workspace, surface and empty composer. It never replays the task or answers a menu.
 
 Create `~/.config/agent-remote-mcp/helpers.toml` with permissions `600` and restart the server to change these defaults.
 
 ```toml
 computer_use = true
+screen_helpers = []
 prefer_claude_chrome = true
 guide_agents = false
 ```
+
+To authorize automatic inspection after inconclusive delivery, put exact session IDs from `list_sessions` in `screen_helpers`. Choose trusted agents with screen access. The server asks an idle helper in the same project to inspect only the target surface, at most once per target every five minutes. The request excludes the original message and asks for no clicks or typing. This can consume agent usage. The helper retains its own permissions. Read its reply using `recovery.helper_session_id`. Read-only MCP calls never contact a helper.
 
 With your authorization, `ask_helper(session_id, helper_session_id)` sends a diagnostic request to another idle agent in the same project. Verify that the helper has screen access first. For an ordinary numbered menu, supply the exact `question` and your chosen label as `choice` from `what_needs_me`. The server rechecks the menu and instructs the helper to verify it again before acting. A receipt tracks the request to the helper. Check the original session to confirm the result.
 

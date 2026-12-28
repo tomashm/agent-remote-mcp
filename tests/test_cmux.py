@@ -35,7 +35,15 @@ class AgentTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
         self.enterContext(
-            patch.dict(os.environ, {"HOME": str(self.home), "CMUX_SURFACE_ID": SENDER})
+            patch.dict(
+                os.environ,
+                {
+                    "HOME": str(self.home),
+                    "CMUX_SURFACE_ID": SENDER,
+                    "CODEX_HOME": str(self.home / ".codex"),
+                    "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
+                },
+            )
         )
         self.root = self.home / "project"
         self.root.mkdir()

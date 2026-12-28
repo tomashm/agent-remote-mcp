@@ -405,8 +405,8 @@ def input_state(session: Live) -> dict:
         session.agent == "codex"
         and session.terminal
         and (session.terminal.tty or session.terminal.workspace_id)
-        and info.get("agent")
         and info.get("state") in ("draft", "unknown")
+        and confirmed_agent(session, info)
         and not dialog(info)
         and info.get("workspace_id")
         and composer.read(target(session), info["workspace_id"]) == ""
@@ -488,6 +488,15 @@ def prompt_empty(session: Live, info: dict, viewport: str | None = None) -> bool
     return info.get("state") == "empty"
 
 
+def codex_view(viewport: str) -> str:
+    if any(
+        "Command Center" in line.partition("│")[0] and "│" in line
+        for line in viewport.splitlines()[-4:]
+    ):
+        return "\n".join(line.partition("│")[2] for line in viewport.splitlines())
+    return viewport
+
+
 def screen(session: Live) -> str:
     info = input_state(session)
     if not confirmed_agent(session, info):
@@ -498,12 +507,61 @@ def screen(session: Live) -> str:
     empty = prompt_empty(session, info, viewport)
     if not empty and not info.get("waiting_on_human") and info.get("lifecycle") != "needsInput":
         raise ValueError("There may be a draft in this terminal. Read replies without the screen.")
-    if session.agent == "codex" and any(
-        "Command Center" in line.partition("│")[0] and "│" in line
-        for line in viewport.splitlines()[-4:]
-    ):
-        viewport = "\n".join(line.partition("│")[2] for line in viewport.splitlines())
+    if session.agent == "codex":
+        viewport = codex_view(viewport)
     return "\n".join(viewport.splitlines()[-24:])[-4000:]
+
+
+def rendered_screen(session: Live) -> str:
+    """Inspect the visible cells of this verified surface, excluding scrollback."""
+    info = input_state(session)
+    terminal = session.terminal
+    workspace = info.get("workspace_id")
+    if (
+        not terminal
+        or not same_uuid(terminal.workspace_id, workspace)
+        or not isinstance(workspace, str)
+        or not confirmed_agent(session, info)
+        or (not dialog(info) and (info.get("blocks_typing") or info.get("state") != "empty"))
+    ):
+        return ""
+    grid = composer.frame(target(session), workspace)
+    if not grid or not grid.get("full") or grid.get("anchor") != "screen":
+        return ""
+    lines = [""] * min(24, grid["rows"])
+    for span in grid["row_spans"]:
+        y = span["row"] - grid["rows"]
+        if -len(lines) <= y < 0:
+            lines[y] += span["text"]
+    if not confirmed_agent(session, input_state(session)):
+        return ""
+    return "\n".join(line.rstrip() for line in lines)[-4000:]
+
+
+def idle_prompt(session: Live, view: str) -> bool:
+    """An empty composer is a status hint. Wake-ups still require live identity checks."""
+    try:
+        info = input_state(session)
+        if (
+            not confirmed_agent(session, info)
+            or dialog(info)
+            or info.get("blocks_typing")
+            or info.get("lifecycle") == "running"
+            or not prompt_empty(session, info, view)
+        ):
+            return False
+        if session.agent == "codex":
+            return bool(
+                info.get("workspace_id")
+                and composer.read(target(session), info["workspace_id"]) == ""
+            )
+        return (
+            agy_prompt_empty(view)
+            if session.agent == "agy"
+            else visible_prompt(session.agent, view) == ""
+        )
+    except (ValueError, OSError, KeyError, TypeError):
+        return False
 
 
 def sync_name(surface: str, workspace: str, title: str) -> None:
@@ -522,11 +580,39 @@ def sync_name(surface: str, workspace: str, title: str) -> None:
             return
 
 
+NUDGE = "Check your cmux inbox."
+
+
+def verified_composer(session: Live, info: dict) -> bool:
+    """A missing lifecycle hook permits only an inbox nudge on a verified Codex grid."""
+    terminal = session.terminal
+    if not (
+        session.agent == "codex"
+        and session.state == "unknown"
+        and terminal
+        and same_uuid(terminal.workspace_id, info.get("workspace_id"))
+        and not terminal.own
+        and not terminal.recovered
+        and foreground(session)
+        and info.get("lifecycle") != "running"
+        and not dialog(info)
+    ):
+        return False
+    view = codex_view(run("cmux", "read-screen", "--surface", target(session)))
+    return bool(
+        view.strip()
+        and not choice_visible(view)
+        and not re.search(r"(?i)esc (?:to )?interrupt", view)
+        and visible_prompt("codex", view) is not None
+    )
+
+
 def submit_codex(session: Live, info: dict, text: str, message_id: str | None = None) -> bool:
     """Paste once. Never submit or erase text that cannot be attributed to this operation."""
     surface = target(session)
     workspace = info.get("workspace_id")
     terminal = session.terminal
+    fallback = message_id is not None and text == NUDGE and session.state == "unknown"
     if (
         not terminal
         or not (terminal.tty or terminal.workspace_id)
@@ -534,7 +620,7 @@ def submit_codex(session: Live, info: dict, text: str, message_id: str | None = 
         or not uuid(workspace)
         or not session.pid
         or (terminal.workspace_id and not same_uuid(terminal.workspace_id, workspace))
-        or not info.get("agent")
+        or (not info.get("agent") and not fallback)
         or dialog(info)
         or info.get("state") != "empty"
         or info.get("blocks_typing")
@@ -548,7 +634,11 @@ def submit_codex(session: Live, info: dict, text: str, message_id: str | None = 
         if (
             not active
             or not active.can_send
-            or (active.state != "idle" and not (cleanup and active.state == "working"))
+            or (
+                active.state != "idle"
+                and not (cleanup and active.state == "working")
+                and not (fallback and active.state == "unknown")
+            )
             or not active.terminal
             or active.terminal.recovered
             or (
@@ -559,11 +649,13 @@ def submit_codex(session: Live, info: dict, text: str, message_id: str | None = 
         ):
             return False
         current = rpc("surface.input_state", surface_id=surface)
+        if fallback and not cleanup and not verified_composer(active, current):
+            return False
         return bool(
             current.get("terminal")
             and current.get("surface_id") == surface
             and same_uuid(current.get("workspace_id"), workspace)
-            and current.get("agent")
+            and (confirmed_agent(active, current) if fallback else current.get("agent"))
             and not dialog(current)
             and foreground(session)
             and composer.read(surface, workspace) == value
@@ -706,11 +798,17 @@ def wake_blocker(session: Live) -> str | None:
         return "The agent is working. Waiting for its next inbox check."
     if session.state == "needs_input":
         return "The agent needs input before it can collect the message."
-    if session.state != "idle" or not session.pid or not session.can_send:
+    if not session.pid or not session.can_send:
         return "Cannot verify an idle agent."
     try:
         info = input_state(session)
-        if not info.get("agent") or not foreground(session):
+        if session.state == "unknown":
+            if (
+                not verified_composer(session, info)
+                or composer.read(target(session), info["workspace_id"]) != ""
+            ):
+                return "Cannot verify the idle prompt."
+        elif not info.get("agent") or not foreground(session):
             return "Cannot verify the foreground agent."
         if dialog(info) or waiting(session, info):
             return "A terminal selection needs attention."
@@ -724,7 +822,7 @@ def wake_blocker(session: Live) -> str | None:
 def wake(session: Live, message_id: str) -> str:
     """Submit a wake-up only on the same idle agent. Never paste the message twice."""
     surface = target(session)
-    nudge = "Check your cmux inbox."
+    nudge = NUDGE
 
     def check() -> dict:
         current = next((s for s in discover() if target(s) == surface), None)
@@ -735,13 +833,16 @@ def wake(session: Live, message_id: str) -> str:
             or current.cwd != session.cwd
             or current.pid != session.pid
             or not current.pid
-            or current.state != "idle"
+            or current.state not in ("idle", "unknown")
             or not current.can_send
             or not foreground(current)
         ):
             raise ValueError("Cannot verify the idle agent.")
         info = input_state(current)
-        if not info.get("agent") or dialog(info):
+        if current.state == "unknown":
+            if session.state != "unknown" or not verified_composer(current, info):
+                raise ValueError("Cannot verify the idle prompt.")
+        elif not info.get("agent") or dialog(info):
             raise ValueError("The terminal is blocked.")
         return info
 
@@ -832,7 +933,10 @@ def message(session: Live, text: str) -> dict:
             raise ValueError("Not delivered. The live terminal changed. Refresh list_sessions.")
     info = input_state(session)
     if not confirmed_agent(session, info) or waiting(session, info):
-        raise ValueError("Not delivered. cmux cannot confirm an agent ready for a message.")
+        raise ValueError(
+            "Not delivered. cmux cannot confirm an agent ready for a message. "
+            "Refresh list_sessions and check read_session with include_screen=true."
+        )
     sender = None if os.environ.get("CMUX_SURFACE_ID") else external_inbox(create=True)
     # Let Claude's hooks wake it. For CLIs that need typing, control the wake-up here
     # so we can recheck the complete draft before committing any input.

@@ -7,7 +7,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 
-from . import cmux, codex, herdr, hooks, transcripts
+from . import cmux, codex, herdr, hooks, recovery, transcripts
 from .backend import (
     Adapter,
     Agent,
@@ -15,10 +15,12 @@ from .backend import (
     Live,
     Startup,
     State,
+    choice_visible,
     project_root,
     startup_prompt,
     timestamp,
     uuid,
+    visible_prompt,
 )
 from .direct import Direct
 from .local import run
@@ -245,23 +247,33 @@ class Sessions:
         if self.direct.owns(session_id):
             return self.direct.read(session_id, count, screen, None if polling else message_id)
         session, root = self.resolve(session_id)
-        result = describe(session, root)
+        result = describe(session, root, recover=False)
         if session.agent == "claude" and not session.transcript:
             path = transcripts.claude_logs({session.uid}).get(session.uid)
             session = replace(session, transcript=path)
-        result["replies"] = recent(session, count, 3000)
+        missing_replies = False
+        try:
+            result["replies"] = recent(session, count, 3000)
+        except (OSError, ValueError, TypeError, KeyError):
+            if not session.terminal:
+                raise
+            result["replies"] = []
+            missing_replies = True
         if message_id:
             try:
                 result.update(cmux.delivery(session, message_id))
             except cmux.InboxUnavailable:
                 if not polling:
                     raise
-        if screen and session.terminal:
-            result["screen"] = (
-                cmux.screen(session)
-                if session.terminal.adapter == "cmux"
-                else herdr.screen(session)
-            )
+        if (
+            screen
+            or session.state == "unknown"
+            or missing_replies
+            or (not polling and result.get("delivery") in ("queued", "unknown", "failed"))
+        ):
+            recovery.apply(session, result, reveal=screen)
+            if missing_replies:
+                result["recovery"]["attempts"].insert(0, "native replies unavailable")
         return result
 
     def send(self, session_id: str, text: str, *, idle_in: Path | None = None) -> dict:
@@ -278,13 +290,26 @@ class Sessions:
         session, root = self.resolve(session_id)
         if idle_in and (root != idle_in or describe(session, root)["state"] != "idle"):
             raise ValueError("The selected agent must be idle in the same project.")
+        if session.state == "unknown" and session.terminal:
+            status = describe(session, root)
+            if status["state"] == "needs_input":
+                raise ValueError(
+                    "Not delivered. The terminal is waiting for user input. Check what_needs_me."
+                )
+            if not status["can_send"]:
+                raise ValueError("Not delivered. " + status["recovery"]["next_step"])
         if not session.can_send:
             raise ValueError(
                 "Not delivered. This session cannot accept a message. Check its state and terminal adapter."
             )
         try:
             if session.loaded:
-                result = codex.message(session, text)
+                try:
+                    result = codex.message(session, text)
+                except (OSError, ValueError) as exc:
+                    raise DeliveryUnconfirmed(
+                        "Native queue unconfirmed. Never replay the task."
+                    ) from exc
             elif session.terminal and session.terminal.adapter == "cmux":
                 with self._command_lock:
                     result = cmux.message(session, text)
@@ -292,6 +317,10 @@ class Sessions:
                 result = herdr.message(session, text)
         except DeliveryUnconfirmed as exc:
             result = {"session_id": session.id, "delivery": "unknown", "delivery_note": str(exc)}
+        if result["delivery"] not in ("read", "delivered") and not result.get("_activity"):
+            report, _ = recovery.inspect(session)
+            report["attempts"].insert(0, "native queue" if session.loaded else "agent delivery")
+            result["recovery"] = report
         return {
             **result,
             "_root": root,
@@ -362,12 +391,14 @@ def launched(session: Live, root: Path) -> dict:
     return {**row, "launch_id": session.id}
 
 
-def describe(session: Live, root: Path) -> dict:
+def describe(session: Live, root: Path, *, recover: bool = True) -> dict:
     row = session.summary(root)
     if session.terminal and session.terminal.adapter == "cmux":
         cmux.capabilities(session, row)
     elif session.terminal and herdr.waiting(session):
         row.update(state="needs_input", can_send=False, can_interrupt=False)
+    if recover and session.state == "unknown":
+        recovery.apply(session, row)
     return row
 
 
@@ -377,6 +408,8 @@ def recent(session: Live, count: int, chars: int) -> list[dict]:
     replies = transcripts.recent_replies(session, count, chars)
     if not replies and session.terminal and session.terminal.adapter == "herdr":
         text = herdr.screen(session, 24 * count, visible=False).strip()
+        if visible_prompt(session.agent, text) and not choice_visible(text):
+            return []
         if text:
             return [{"source": "terminal", "text": text[-chars:], "truncated": len(text) > chars}]
     return replies

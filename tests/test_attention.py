@@ -317,6 +317,70 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("Private answer", text)
                 self.assertNotIn("Private answer", json.dumps(await self.call("what_needs_me")))
 
+    async def test_client_guidance_and_screen_privacy(self):
+        self.enable_alerts()
+        for tool in await self.server.list_tools():
+            if tool.name in ("spawn_agent", "send_message", "ask_helper", "follow_up"):
+                assert tool.description is not None
+                self.assertIn("wait_for_session", tool.description)
+                self.assertIn("notify_when_done", tool.description)
+        result = await self.call("read_session", session_id=self.sid)
+        self.assertIsNone(result["screen"])
+        self.assertIn("include_screen=true", result["screen_hint"])
+        receipt = await self.call("send_message", session_id=self.sid, text="test")
+        self.assertIn("No automatic client notification", receipt["notification_hint"])
+        self.assertIn("notify_when_done", receipt["notification_hint"])
+        self.assertIn("cmux screen", receipt["recovery"]["attempts"])
+
+    async def test_unknown_session_uses_alternate_views_without_returning_raw_text(self):
+        for adapter, fallback in [(cmux, "rendered_screen"), (herdr, "prompt_view")]:
+            tab = Terminal("herdr" if adapter is herdr else "cmux", "pane", "work", True)
+            self.live[self.sid] = (replace(self.agent, terminal=tab, state="unknown"), self.root)
+            with (
+                patch.object(adapter, "screen", side_effect=ValueError("unavailable")),
+                patch.object(adapter, fallback, return_value=MENU),
+            ):
+                details = await self.call("read_session", session_id=self.sid, include_screen=True)
+            self.assertEqual(details["state"], "needs_input")
+            self.assertFalse(details["can_send"])
+            self.assertTrue(details["recovery"]["needs_user"])
+            self.assertGreaterEqual(len(details["recovery"]["attempts"]), 2)
+            self.assertNotIn("Private screen", json.dumps(details))
+            self.assertIsNone(details["screen"])
+        self.sent.assert_not_called()
+
+    async def test_automatic_helper_is_read_only_scoped_and_throttled(self):
+        helper = replace(self.agent, uid="helper", terminal=Terminal("cmux", "other", "work", True))
+        path = self.config / "helpers.toml"
+        path.write_text(f'screen_helpers = ["{helper.id}"]')
+        path.chmod(0o600)
+        self.server = build_server(self.hub)
+        self.live[helper.id] = (helper, self.root.parent)
+        args = {"session_id": self.sid, "text": "private task"}
+        self.screen.return_value = ""
+        queued = self.sent.return_value
+        self.sent.side_effect = [
+            queued,
+            queued,
+            queued,
+            {"session_id": helper.id, "delivery": "read"},
+            queued,
+        ]
+        await self.call("send_message", **args)
+        self.live[helper.id] = (helper, self.root)
+        with patch.object(cmux, "input_state", return_value={"agent": True, "state": "draft"}):
+            blocked = await self.call("send_message", **args)
+        self.assertEqual(blocked["recovery"]["needs_user"], "possible draft")
+        result = await self.call("send_message", **args)
+        self.assertEqual(result["delivery"], "queued")
+        self.assertEqual(result["recovery"]["helper_delivery"], "read")
+        target, text = self.sent.call_args.args
+        self.assertEqual(target, helper)
+        self.assertIn("Never type", text)
+        self.assertNotIn("private task", text)
+        await self.call("send_message", **args)
+        self.assertEqual(self.sent.call_count, 5)
+
     async def test_helper_is_scoped_and_never_gets_the_screen(self):
         helper = replace(self.agent, uid="helper", terminal=Terminal("cmux", "other", "work", True))
         for member, root in [
@@ -333,6 +397,7 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
         self.sent.return_value = {"delivery": "read", "session_id": helper.id}
         receipt = await self.call("ask_helper", session_id=self.sid, helper_session_id=helper.id)
         self.assertEqual(receipt["session_id"], helper.id)
+        self.assertIn("wait_for_session", receipt["notification_hint"])
         self.sent.assert_called_once()
         target, text = self.sent.call_args.args
         self.assertEqual(target, helper)

@@ -34,7 +34,8 @@ AUTONOMY = (
 )
 
 ALERT_HINT = (
-    "For a requested user alert, call notify_when_done if available and verify watching=true. "
+    "Only if the user explicitly requests a push, call notify_when_done if available and verify watching=true. "
+    "Keep routine progress and receipts in the conversation. Never push the same answer twice. "
     "A push reaches the user but cannot wake this conversation."
 )
 
@@ -418,7 +419,7 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
             )
 
     push_hint = (
-        "For a user alert, call notify_when_done and verify watching=true. Push only reaches the user."
+        "Only for an explicitly requested push, call notify_when_done and verify watching=true. Push only reaches the user."
         if notifications
         else "User push is not configured."
     )
@@ -457,7 +458,7 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
             raise ValueError("notify_on_attention requires a command with allow_manual enabled.")
         if (
             config.notify_on_attention
-            or config.notify_on_completion
+            or config.failure_alerts
             or config.notify_on_delivery
             or config.auto_wake
             or inbox.wake
@@ -472,7 +473,7 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         @server.tool(
             annotations=alert,
             description=(
-                "Register a requested user alert with session_id=launch_id or the session_id and "
+                "Only for an explicitly requested push. Register with session_id=launch_id or the session_id and "
                 "optional message_id from a send. Verify watching=true. Sends a title and excerpt "
                 "on completion, failure, input needed or a matching reply. Watches end on server "
                 "shutdown. Registration cannot confirm phone delivery. A push cannot wake the "
@@ -492,16 +493,23 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
                 title: Annotated[str, Field(min_length=1, max_length=100)] = SERVER_NAME,
                 session_id: str | None = None,
             ) -> dict[str, bool]:
-                """Send one immediate alert when waiting for the user's action, even mid-turn.
-                Supply your exact session_id when available so the user can find the source.
-                State what is needed. Omit secrets and private output. Success confirms only
+                """Send one immediate alert for a needed action, failure or explicitly requested push.
+                Never send receipts, routine completions or a repeat of an answer already pushed.
+                Supply your exact session_id to include the project or name the project yourself.
+                State the subject and what is needed. Omit secrets and private output. Success confirms only
                 that the locally configured command completed. Never treat an alert as approval."""
                 owner = (
                     await asyncio.to_thread(inbox.owner, session_id)
                     if session_id is not None
                     else None
                 )
-                result = await asyncio.to_thread(notifications.notify_user, message, title)
+                result = await asyncio.to_thread(
+                    notifications.notify_user,
+                    message,
+                    title,
+                    project=owner[1].name if owner else None,
+                    session_id=owner[0] if owner else None,
+                )
                 if owner:
                     sid, root = owner
                     await asyncio.to_thread(inbox.record, root.name, sid, "notification", message)

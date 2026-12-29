@@ -433,6 +433,7 @@ print(json.dumps(dict(type='turn.completed',usage=dict(cached_input_tokens=500))
         key = (str(self.root), session.id)
         monitor.observe(self.inbox, {key: "working"}, set())
         monitor.observe(self.inbox, {key: "idle"}, set())
+        self.live[session.id] = (replace(session, state="idle"), self.root)
         item = {
             "id": "abc",
             "session_id": session.id,

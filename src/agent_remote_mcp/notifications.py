@@ -66,10 +66,18 @@ class Config(BaseModel, extra="forbid"):
     enabled: bool = True
     notify_on_input: bool = False
     notify_on_attention: StrictBool = False
+    notify_on_failure: StrictBool | None = None
+    # Older configurations still enable event tracking, never success pushes.
     notify_on_completion: StrictBool = False
     notify_on_delivery: StrictBool = False
     auto_wake: StrictBool = True
     notifiers: list[Destination] = Field(min_length=1)
+
+    @property
+    def failure_alerts(self) -> bool:
+        return (
+            self.notify_on_completion if self.notify_on_failure is None else self.notify_on_failure
+        )
 
     @field_validator("notifiers")
     @classmethod
@@ -144,6 +152,24 @@ def send(destination: Destination, title: str, message: str) -> None:
         post(destination.url, data, destination.token)
 
 
+def subject(project: str | None, title: str) -> str:
+    prefix = " ".join(project.split())[:48] + " · " if project else ""
+    return prefix + " ".join(title.split())[:100]
+
+
+def excerpt(text: str) -> str:
+    return " ".join(text.split())[:240]
+
+
+def batch_message(lines: list[str]) -> str:
+    message = ""
+    for index, line in enumerate(lines):
+        if len(message) + len(line) > 950:
+            return message + f"\n+{len(lines) - index} more"
+        message += ("\n" if message else "") + line
+    return message
+
+
 def alert(details: dict) -> tuple[str, str]:
     title = " ".join(details["title"].split())[:100] or details["agent"]
     if direct := details.get("direct_replies"):
@@ -156,7 +182,7 @@ def alert(details: dict) -> tuple[str, str]:
         replies = details["replies"]
         if not summary and replies and replies[-1].get("source") != "terminal":
             summary = replies[-1]["text"]
-    return f"{title} · {state}", " ".join(summary.split())[:240] or state
+    return f"{subject(details.get('project'), title)} · {state}", excerpt(summary) or state
 
 
 @dataclass
@@ -166,6 +192,7 @@ class Watch:
     previous: dict | None = None
     pending: dict | None = None
     attempts: int = 0
+    notified: str | None = None
 
     def observe(self, details: dict) -> None:
         replies = details.get("replies")
@@ -203,14 +230,16 @@ class Notifications:
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
 
-    def notify_user(self, message: str, title: str) -> dict[str, bool]:
+    def notify_user(
+        self, message: str, title: str, *, project: str | None = None, session_id: str | None = None
+    ) -> dict[str, bool]:
         if not self.manual or self.stopped.is_set():
             raise ValueError("Immediate notifications are unavailable.")
         validate_prompt(message)
         if not title.strip() or not title.isprintable():
             raise ValueError("Provide a short, single-line title.")
         try:
-            send(self.manual, title, message)
+            send(self.manual, subject(project, title), message)
         except (
             OSError,
             subprocess.SubprocessError,
@@ -222,8 +251,17 @@ class Notifications:
             # Command errors can include arguments and private notification text.
             print(f"{timestamp()} notify_user failed", file=sys.stderr, flush=True)
             raise ValueError("Notification command failed or timed out.") from None
+        if session_id:
+            self.remember_alert(session_id, message)
         print(f"{timestamp()} notify_user completed", file=sys.stderr, flush=True)
         return {"command_completed": True}
+
+    def remember_alert(self, session_id: str, message: str) -> None:
+        # Limit deduplication to watches already armed for this session.
+        with self.lock:
+            for (sid, _), watch in self.watches.items():
+                if sid == session_id:
+                    watch.notified = excerpt(message)
 
     def remember_start(self, session_id: str) -> None:
         """Bridge the interval between a launch receipt and the client's watch request."""
@@ -315,7 +353,7 @@ class Notifications:
             and time.monotonic() >= self.next_check
         ):
             active = (
-                self.config.notify_on_completion
+                self.config.failure_alerts
                 or self.config.notify_on_delivery
                 or self.config.auto_wake
             )
@@ -327,7 +365,13 @@ class Notifications:
         assert watch.pending is not None
         sent.add(key[0])
         watch.attempts += 1
-        if self.deliver(watch.pending) or watch.attempts >= 3:
+        details = watch.pending
+        duplicate = (
+            details["state"] not in ("failed", "needs_input")
+            and details.get("delivery") != "failed"
+            and watch.notified == alert(details)[1]
+        )
+        if duplicate or self.deliver(details) or watch.attempts >= 3:
             with self.lock:
                 self.watches.pop(key, None)
 
@@ -335,6 +379,8 @@ class Notifications:
         title, message = alert(details)
         if not self.broadcast(title, message):
             return False
+        if details.get("id"):
+            self.remember_alert(details["id"], message)
         if self.record and details.get("project"):
             self.record(details["project"], details["id"], "notification", message)
         return True

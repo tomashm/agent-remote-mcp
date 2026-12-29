@@ -11,6 +11,7 @@ from typing import Any
 from . import cmux, herdr, monitor
 from .backend import AGENTS, Live, NotIdle, choice_visible, startup_prompt, timestamp
 from .decisions import ACK_TIMEOUT, Decisions, database
+from .notifications import batch_message, subject
 from .sessions import describe
 
 
@@ -62,6 +63,24 @@ def blocker(session: Live, row: dict) -> dict:
     return {"waiting_for": "agent input"} if waiting else {}
 
 
+def attention_line(item: dict) -> str:
+    """Use prompt categories only. Never forward a terminal screen or a draft."""
+    match item["kind"]:
+        case "input":
+            reason = "Needs " + item["waiting_for"]
+        case "decision":
+            reason = "Decision needed" if item["status"] == "open" else "Answer unconfirmed"
+            reason += " · " + " ".join(item["question"].split())[:100]
+        case "launch":
+            reason = "Agent launch unconfirmed"
+        case _:
+            reason = {
+                "failed": "Message delivery failed",
+                "queued": "Message still queued",
+            }.get(item["status"], "Message delivery unconfirmed")
+    return subject(item["project"], item.get("title") or "Agent") + " · " + reason
+
+
 class Attention:
     def __init__(self, inbox: Decisions, decision_cli: str | None):
         self.inbox = inbox
@@ -77,7 +96,7 @@ class Attention:
         if result.get("state") == "working" and result.get("id"):
             if alerts:
                 alerts.remember_start(result["id"])
-            if not self.inbox.wake and not (alerts and alerts.config.notify_on_completion):
+            if not self.inbox.wake and not (alerts and alerts.config.failure_alerts):
                 return result
             key = (str(self.backend.roots[result["project"]]), result["id"])
             try:
@@ -481,13 +500,16 @@ class Attention:
                 )
         if alerts:
             self.idle_checks = idle_checks
-        if (alerts and alerts.config.notify_on_completion) or (
-            sent is not None and self.inbox.wake
-        ):
+        titles = {}
+        if (alerts and alerts.config.failure_alerts) or (sent is not None and self.inbox.wake):
+            titles = {(str(root), session.id): session.title for session, root in live.values()}
             for job in self.backend.direct.list_sessions(False):
                 root = self.backend.roots[job["project"]]
                 states[str(root), job["id"]] = job["state"]
+                titles[str(root), job["id"]] = job["title"]
             monitor.observe(self.inbox, states, sent or set())
+        if alerts:
+            monitor.flush(self.inbox, titles)
         items.extend(
             self.outstanding(
                 live,
@@ -498,6 +520,12 @@ class Attention:
             entry = live.get(item["session_id"])
             if entry and entry[1].name == item["project"]:
                 item["title"] = entry[0].title[:100]
+                if (
+                    item["kind"] == "message"
+                    and item["status"] == "queued"
+                    and entry[0].state == "working"
+                ):
+                    item["overdue"] = False
             if (
                 sent is not None
                 and self.inbox.wake
@@ -525,16 +553,20 @@ class Attention:
         if not alerts:
             return
         snapshot = self.snapshot(sent)
-        monitor.flush(self.inbox)
         if not alerts.config.notify_on_attention:
             return
         blocked = set()
         due = set()
+        candidates = {}
         for item in snapshot["items"]:
             root = str(self.backend.roots[item["project"]])
             if item["kind"] == "input":
                 if not alerts.config.notify_on_input:
-                    blocked.add((root, "input:" + item["session_id"]))
+                    key = (root, "input:" + item["session_id"])
+                    blocked.add(key)
+                    candidates[key] = item
+                    if item["session_id"] in sent:
+                        due.add(key)
             elif (
                 item.get("overdue")
                 or item.get("status") == "failed"
@@ -543,7 +575,9 @@ class Attention:
                     and item["notification"] in ("failed", "not_configured")
                 )
             ):
-                due.add((root, item["id"]))
+                key = (root, item["id"])
+                due.add(key)
+                candidates[key] = item
         due.update(self.blocked & blocked)
         cleared = self.blocked - blocked
         self.blocked = blocked
@@ -553,7 +587,8 @@ class Attention:
             db.execute("DELETE FROM attention_alerts WHERE sent < ?", (time.time() - 7 * 86400,))
             fresh = [
                 key
-                for key in due
+                for key in candidates
+                if key in due
                 if db.execute(
                     "INSERT OR IGNORE INTO attention_alerts VALUES(?,?,?)", (*key, time.time())
                 ).rowcount
@@ -578,12 +613,15 @@ class Attention:
                             "delivery",
                             item["failure"] or "Answer overdue",
                         )
-        if fresh:
+        notify = [
+            key
+            for key in fresh
+            if not (candidates[key]["kind"] == "input" and candidates[key]["session_id"] in sent)
+        ]
+        if notify:
             try:
-                alerts.notify_user(
-                    "An agent needs input or delivery is unconfirmed. Ask what needs attention.",
-                    "Agent Remote MCP",
-                )
+                lines = [attention_line(candidates[key]) for key in notify]
+                alerts.notify_user(batch_message(lines), "Needs attention")
             except ValueError:
                 with database() as db:
-                    db.executemany("DELETE FROM attention_alerts WHERE root=? AND item=?", fresh)
+                    db.executemany("DELETE FROM attention_alerts WHERE root=? AND item=?", notify)

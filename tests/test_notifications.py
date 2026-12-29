@@ -173,6 +173,29 @@ class WatchTests(unittest.TestCase):
         }
         self.read.return_value = self.detail
 
+    def test_overlapping_requests_share_one_push_with_project_context(self):
+        self.service.watch("one", None)
+        self.service.watch("one", "ab12cd34")
+        self.read.return_value = self.detail | {"state": "idle", "project": "example"}
+        self.service.check()
+        self.send.assert_called_once_with(
+            self.config.notifiers[0], "example · task · idle", "answer"
+        )
+        self.assertFalse(self.service.watches)
+
+    def test_manual_reply_only_suppresses_the_current_watch(self):
+        self.service.manual = Command(type="command", argv=["/bin/echo"], allow_manual=True)
+        self.service.watch("one", None)
+        self.service.notify_user("answer", "Review", project="example", session_id="one")
+        self.read.return_value = self.detail | {"state": "idle"}
+        self.service.check()
+        self.send.assert_called_once()
+        self.read.return_value = self.detail
+        self.service.watch("one", None)
+        self.read.return_value = self.detail | {"state": "idle"}
+        self.service.check()
+        self.assertEqual(self.send.call_count, 2)
+
     def test_fast_completion_before_watch_or_between_polls(self):
         self.read.return_value = self.detail | {"state": "idle"}
         self.service.remember_start("one")

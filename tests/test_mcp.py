@@ -199,7 +199,9 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
             reply = await call("wait_for_session", **follow)
             self.assertEqual(reply["direct_replies"][0]["text"], "done")
             notifications.check()
-            send.assert_called_once_with(config.notifiers[0], "task · replied", "done")
+            send.assert_called_once_with(
+                config.notifiers[0], f"{root.name} · task · replied", "done"
+            )
 
 
 class WaitTests(unittest.IsolatedAsyncioTestCase):

@@ -535,7 +535,7 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
             alerts.next_check = 0
             alerts.check()
             send.assert_called_once()
-            self.assertNotIn("Example", str(send.call_args))
+            self.assertIn("example · Example · Needs terminal choice", send.call_args.args[2])
             self.assertNotIn("Private screen", str(send.call_args))
             alerts = self.enable_alerts()
             for _ in range(2):
@@ -570,6 +570,8 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
             alerts.next_check = 0
             alerts.check()
             self.assertEqual(send.call_count, 2)
+            self.assertIn("example · Example · Message still queued", send.call_args.args[2])
+            self.assertIn("Answer unconfirmed", send.call_args.args[2])
             alerts.next_check = 0
             alerts.check()
             self.assertEqual(send.call_count, 2)
@@ -655,9 +657,7 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
             alerts.check()
             alerts.next_check = 0
             alerts.check()
-            send.assert_called_once()
-            self.assertIn("completed", send.call_args.args[2])
-            self.assertNotIn("Private screen", str(send.call_args))
+            send.assert_not_called()
             events = (await self.call("wait_for_events", after=0, timeout_seconds=0))["events"]
             self.assertEqual(
                 [(e["session_id"], e["kind"]) for e in events],
@@ -684,9 +684,7 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
             self.monitor().check()
             wake.assert_called_once_with(self.sid, self.root, "surface", self.ticket)
             self.sent.assert_called_once()
-            send.assert_called_once()
-            self.assertIn("read", send.call_args.args[2])
-            self.assertNotIn("Private task", str(send.call_args))
+            send.assert_not_called()
             (event,) = (await self.call("wait_for_events", after=0, timeout_seconds=0))["events"]
             self.assertEqual((event["kind"], event["message_id"]), ("read", result["message_id"]))
             self.assertFalse((await self.call("what_needs_me"))["items"])
@@ -727,13 +725,31 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(wake.call_count, 2)
             self.sent.assert_called_once()
 
-    async def test_passive_receipt_is_pushed_once_even_after_notifier_failure(self):
+    async def test_receipts_and_legacy_success_retries_stay_in_the_event_stream(self):
         service = self.monitor()
         await self.call("send_message", session_id=self.sid, text="Task")
         self.original["state"] = "delivered"
         self.assertFalse((await self.call("what_needs_me"))["items"])
-        with patch("agent_remote_mcp.notifications.send", side_effect=OSError) as send:
+        with database() as db:
+            for kind in ("completed", "read"):
+                Decisions(self.hub, None).event(db, str(self.root), self.sid, kind, kind, push=True)
+            db.execute("UPDATE events SET push_after=0")
+        with patch("agent_remote_mcp.notifications.send") as send:
             service.check()
+            self.monitor().check()
+            send.assert_not_called()
+        with database() as db:
+            self.assertEqual(db.execute("SELECT count(push_after) FROM events").fetchone()[0], 0)
+        events = (await self.call("wait_for_events", after=0, timeout_seconds=0))["events"]
+        self.assertEqual([e["kind"] for e in events], ["delivered", "completed", "read"])
+
+    async def test_failure_retries_with_project_and_subject_only(self):
+        service = self.monitor()
+        self.live[self.sid] = (replace(self.agent, state="working"), self.root)
+        service.check()
+        self.live[self.sid] = (replace(self.agent, state="failed"), self.root)
+        with patch("agent_remote_mcp.notifications.send", side_effect=OSError) as send:
+            self.monitor().check()
             self.monitor().check()
             send.assert_called_once()
             with database() as db:
@@ -742,5 +758,34 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
             self.monitor().check()
             self.monitor().check()
             self.assertEqual(send.call_count, 2)
-            self.assertIn("delivered", send.call_args.args[2])
-            self.sent.assert_called_once()
+            self.assertEqual(send.call_args.args[2], "example · Example · Turn failed")
+
+    async def test_queued_message_waits_quietly_while_agent_works(self):
+        alerts = self.enable_alerts()
+        await self.call("send_message", session_id=self.sid, text="Task")
+        with database() as db:
+            db.execute("UPDATE followups SET created=0")
+        self.live[self.sid] = (replace(self.agent, state="working"), self.root)
+        with patch("agent_remote_mcp.notifications.send") as send:
+            alerts.check()
+            send.assert_not_called()
+            self.live[self.sid] = (self.agent, self.root)
+            alerts.next_check = 0
+            alerts.check()
+            send.assert_called_once()
+            self.assertIn("Message still queued", send.call_args.args[2])
+
+    async def test_requested_push_is_not_followed_by_a_completion(self):
+        service = self.monitor()
+        self.live[self.sid] = (replace(self.agent, state="working"), self.root)
+        service.check()
+        with patch("agent_remote_mcp.notifications.send") as send:
+            await self.call("notify_user", session_id=self.sid, message="Review ready")
+            self.live[self.sid] = (self.agent, self.root)
+            service.next_check = 0
+            service.check()
+            self.monitor().check()
+            send.assert_called_once()
+            self.assertIn("example", send.call_args.args[1])
+            events = (await self.call("wait_for_events", after=0, timeout_seconds=0))["events"]
+            self.assertEqual([e["kind"] for e in events], ["notification", "completed"])

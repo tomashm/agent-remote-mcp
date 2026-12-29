@@ -16,7 +16,7 @@ user_key = "YOUR_USER_KEY"
 app_token = "YOUR_APP_TOKEN"
 ```
 
-Each `[[notifiers]]` entry receives the session title, state and up to 240 characters of the latest answer or error. This can include private data. Set `notify_on_input = true` to also alert when any allowed session needs input. Read-only servers ignore this file. Clients cannot change destinations.
+For requested watches, each `[[notifiers]]` entry receives the project, session title, state and up to 240 characters of the latest answer or error. This can include private data. Set `notify_on_input = true` to also alert when any allowed session needs input. Read-only servers ignore this file. Clients cannot change destinations.
 
 ## Other destinations
 
@@ -30,7 +30,7 @@ Use HTTPS for remote destinations. Commands run directly without a shell. Keep u
 
 ## Immediate alerts
 
-Use `notify_user` for a one-way alert or [`request_decision`](decisions.md) to collect an answer. Set `allow_manual = true` on one command in your private `notifications.toml` (mode `600`). For example, choose a program that accepts a title as its first argument and reads the message from standard input.
+Use `notify_user` for an action the user must take, a failure or an explicitly requested alert. Include the session ID so the server can add the project name. Otherwise put the project and subject in the title. Use [`request_decision`](decisions.md) to collect an answer. Set `allow_manual = true` on one command in your private `notifications.toml` (mode `600`). For example, choose a program that accepts a title as its first argument and reads the message from standard input.
 
 ```toml
 [[notifiers]]
@@ -69,24 +69,23 @@ Use `include_summary = false` for timing and kind only, or `retention_days = 0` 
 
 ## Attention alerts
 
-Set `notify_on_attention = true` above the first `[[notifiers]]` in the private file. Enable `allow_manual` on one command. This setting defaults to false. The command receives a generic reminder to check the [briefing](decisions.md), without project names, screen text or message contents. Decision requests still send their own question immediately.
+Set `notify_on_attention = true` above the first `[[notifiers]]` in the private file. Enable `allow_manual` on one command. This setting defaults to false. The command receives the project, the session title when available and a reason such as a terminal choice or a failed delivery. It never copies a terminal screen or draft. Decision requests still send their own question immediately.
 
-The default check interval is about 30 seconds. Two consecutive scans must see the same session waiting for input. Failed deliveries and overdue answers, sends or launches also trigger a reminder. The grace period for missing receipts is 60 seconds. New items share one alert per check. The server remembers alerts across restarts for up to seven days and retries a failed command on the next check.
+The default check interval is about 30 seconds. Two consecutive scans must see the same session waiting for input. Failed deliveries and overdue answers, sends or launches also trigger a reminder. The grace period for missing receipts is 60 seconds. Messages queued behind a working agent stay quiet until the agent is free. New items share one alert per check. The server remembers alerts across restarts for up to seven days and retries a failed command on the next check.
 
-Keep `notify_on_input = false` for private reminders. If enabled, the existing session alerts with excerpts take priority for terminal input.
+Keep `notify_on_input = false` to omit reply excerpts from automatic input reminders. If enabled, the existing session alerts with excerpts take priority for terminal input.
 
 ## Automatic updates
 
-Place these options above the first `[[notifiers]]` in the private configuration. Completion and delivery alerts default to off. Background recovery defaults to on when notifications are enabled. Set `auto_wake = false` to disable background nudges.
+Place these options above the first `[[notifiers]]` in the private configuration. Failure alerts default to off. Background recovery defaults to on when notifications are enabled.
 
 ```toml
-notify_on_completion = true
-notify_on_delivery = true
+notify_on_failure = true
 auto_wake = true
 ```
 
-- Completion monitoring covers all selected projects, including native sessions, cmux and Herdr. The server reports an observed working turn becoming idle or failed. A turn ending does not guarantee success. A session disappearing, waiting for input or already idle at startup does not count. A short external turn between scans can go unseen.
-- Delivery alerts require a matching cmux receipt. They distinguish delivery or pickup from an agent reply. Each automatic batch contains short identifiers and states, without task text, titles or reply excerpts. If every destination fails, the server retries after a minute for up to a day.
+- Failure monitoring covers native sessions, cmux and Herdr. A working turn that fails triggers an alert with the project and session title. If every destination fails, the server retries after a minute for up to a day. A short external turn between scans can go unseen.
+- Delivery, read and normal completion events stay in the conversation. They never trigger automatic pushes, even with older settings. The legacy `notify_on_completion` setting enables failure alerts unless `notify_on_failure` overrides it. The legacy `notify_on_delivery` setting only enables faster receipt checks.
 - Automatic recovery checks the original queued message, sender, project and terminal. It can nudge an idle agent twice in the first day, starting after 15 seconds with at least 45 seconds between attempts on a terminal. It never resends the task or chooses a menu item. A draft, decision or uncertain identity blocks typing. Other adapters lack matching inbox receipts. Check their replies before retrying.
 
 These options enable checks about every three seconds plus scan time. Unchanged idle screens are rechecked about every 30 seconds. Keep `notify_on_attention` enabled for stalled deliveries and terminal prompts. Ask for `what_needs_me` to see the age and reason for each unresolved delivery.
@@ -99,7 +98,7 @@ The client must keep a wait open or poll at conversational pauses. The server ca
 
 ## Follow a session or message
 
-Call `notify_when_done(session_id=launch_id)` immediately after spawning. For a message, use the returned `session_id` and any `message_id`. Herdr uses the session ID alone. Check for `watching=true` before reporting that the watch is active. This confirms registration only. If every destination fails, the server tries the same alert up to three times in total.
+Only when the user asks for a push, call `notify_when_done(session_id=launch_id)` immediately after spawning. Use conversational waits for routine follow-up. If the same answer was already pushed with a session ID while the watch was active, the watch skips the duplicate. For a message, use the returned `session_id` and any `message_id`. Herdr uses the session ID alone. Check for `watching=true` before reporting that the watch is active. This confirms registration only. If every destination fails, the server tries the same alert up to three times in total.
 
 A session watch can detect a new assistant reply between scans. For a launch observed working, the server also remembers the start for two minutes so a watch can catch a fast finish. An old idle session waits for new work. Terminal redraws never count as replies.
 

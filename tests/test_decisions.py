@@ -54,10 +54,10 @@ class DecisionTests(unittest.IsolatedAsyncioTestCase):
         with patch("agent_remote_mcp.notifications.send") as send:
             first = await self.request(recommendation="Text", details="Short output.")
             self.assertEqual(first["notification"], "command_completed")
-            send.assert_called_once_with(dest, "Decision needed", "Choose a format?")
+            send.assert_called_once_with(dest, "project · Decision needed", "Choose a format?")
             send.side_effect = OSError("private")
             second = await self.request("Sign in locally?", needs_local_presence=True)
-            send.assert_called_with(dest, "Needed at the computer", "Sign in locally?")
+            send.assert_called_with(dest, "project · Needed at the computer", "Sign in locally?")
         self.assertEqual(second["notification"], "failed")
         self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
         self.server = build_server(Sessions(self.hub.roots))

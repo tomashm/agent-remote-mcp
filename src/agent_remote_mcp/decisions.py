@@ -330,7 +330,7 @@ class Decisions:
         if self.notifications and self.notifications.manual:
             title = "Needed at the computer" if needs_local_presence else "Decision needed"
             try:
-                self.notifications.notify_user(question, title)
+                self.notifications.notify_user(question, title, project=root.name)
                 notification = "command_completed"
             except ValueError:
                 notification = "failed"

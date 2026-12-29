@@ -2,14 +2,15 @@
 
 import sqlite3
 import time
+from pathlib import Path
 
 from .decisions import Decisions, database
+from .notifications import batch_message, subject
 
 
 def receipt(
     inbox: Decisions, db: sqlite3.Connection, root: str, sid: str, original: str, state: str
 ) -> None:
-    alerts = inbox.notifications
     inbox.event(
         db,
         root,
@@ -17,7 +18,6 @@ def receipt(
         state,
         f"Message {state}",
         message_id=original[:8],
-        push=bool(alerts and alerts.config.notify_on_delivery),
     )
 
 
@@ -42,9 +42,10 @@ def observe(inbox: Decisions, states: dict[tuple[str, str], str], sent: set[str]
                         kind,
                         "Turn " + kind,
                         push=bool(
-                            sid not in sent
+                            kind == "failed"
+                            and sid not in sent
                             and inbox.notifications
-                            and inbox.notifications.config.notify_on_completion
+                            and inbox.notifications.config.failure_alerts
                         ),
                     )
 
@@ -95,7 +96,7 @@ def reserve_wake(row: sqlite3.Row) -> bool:
     return False
 
 
-def flush(inbox: Decisions) -> None:
+def flush(inbox: Decisions, titles: dict[tuple[str, str], str]) -> None:
     """Claim pushes before external I/O. Retry a failed batch without repeating agent actions."""
     alerts = inbox.notifications
     if not alerts or alerts.stopped.is_set():
@@ -110,15 +111,13 @@ def flush(inbox: Decisions) -> None:
         ):
             if not inbox.allowed(row):
                 continue
-            enabled = (
-                alerts.config.notify_on_delivery
-                if row["message_id"]
-                else alerts.config.notify_on_completion
-            )
-            if enabled:
-                batch.append(row)
-                if len(batch) == 10:
-                    break
+            # A previous server version may have queued a success for retry.
+            if row["kind"] != "failed" or not alerts.config.failure_alerts:
+                db.execute("UPDATE events SET push_after=NULL WHERE seq=?", (row["seq"],))
+                continue
+            batch.append(row)
+            if len(batch) == 10:
+                break
         db.executemany(
             "UPDATE events SET push_after=? WHERE seq=?", [(now + 60, r["seq"]) for r in batch]
         )
@@ -126,11 +125,9 @@ def flush(inbox: Decisions) -> None:
         return
     lines = []
     for row in batch:
-        agent, _, uid = row["session"].partition("/")
-        name = f"{agent} {uid[:8]}" if uid else f"Agent {agent[:8]}"
-        item = f"message {row['message_id']}" if row["message_id"] else "turn"
-        lines.append(f"{name} · {item} {row['kind']}")
-    if alerts.broadcast("Agent Remote MCP", "\n".join(lines)):
+        title = titles.get((row["root"], row["session"])) or "Agent"
+        lines.append(subject(Path(row["root"]).name, title) + " · Turn failed")
+    if alerts.broadcast("Agent failed", batch_message(lines)):
         with database() as db:
             db.executemany(
                 "UPDATE events SET push_after=NULL WHERE seq=?", [(r["seq"],) for r in batch]

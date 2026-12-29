@@ -25,11 +25,15 @@ To enable it, create `~/.config/agent-remote-mcp/chief.toml` outside your projec
 ```toml
 enabled = true
 agent = "claude"
+model = "sonnet"
+effort = "high"
 include_replies = false
 adaptive_cache = true
 ```
 
-Choose `claude` or `codex`. Enabling the coordinator allows that CLI to send project names, session IDs and short event summaries from all configured projects to its model provider. Messages sent through the server trigger activity without copying the instruction. Set `include_replies = true` to also include up to 400 characters of the latest reply after a turn ends. Advice can reflect that content.
+Choose `claude` or `codex`. Both `model` and `effort` are optional. Omit either to keep the isolated CLI's default for that setting. Use a model ID or alias that your CLI accepts. Choose a supported effort level from `low`, `medium`, `high`, `xhigh` or `max`. Codex also accepts `ultra` and `persistent` on compatible models. These settings apply to the coordinator's automatic briefings, answers and cache renewals. Builders and side questions keep their own settings.
+
+Enabling the coordinator allows that CLI to send project names, session IDs and short event summaries from all configured projects to its model provider. Messages sent through the server trigger activity without copying the instruction. Set `include_replies = true` to also include up to 400 characters of the latest reply after a turn ends. Advice can reflect that content.
 
 The local monitor detects turn endings, requests for input and overdue deliveries. A fast external turn can finish between observations. The worker groups new events by project and records each decision before requesting advice. Overlapping servers share the same event cursor. A failed request leaves the record intact and does not repeat the action. Routine local checks and delivery receipts use no model calls. Existing [notification settings](notifications.md) control pushes.
 

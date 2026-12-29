@@ -180,6 +180,42 @@ print(json.dumps(dict(type='turn.completed',usage=dict(cached_input_tokens=500))
         self.addCleanup(chief.close)
         return chief
 
+    def test_private_model_and_effort_only_apply_to_coordinator(self):
+        cfg = self.home / ".config/agent-remote-mcp/chief.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        for agent in ("claude", "codex"):
+            cfg.write_text(
+                f'enabled=true\nagent="{agent}"\nmodel="example-model"\neffort="xhigh"\n'
+            )
+            cfg.chmod(0o600)
+            chief = Chief()
+            with patch.object(side, "query", return_value=("OK", {})) as query:
+                chief.query("KEEP", timeout=12)
+                self.assertEqual(query.call_args.args[0], agent)
+                self.assertEqual(query.call_args.kwargs["model"], "example-model")
+                self.assertEqual(query.call_args.kwargs["effort"], "xhigh")
+            args = side.command(
+                agent, None, model=chief.settings.model, effort=chief.settings.effort
+            )
+            self.assertEqual(args[args.index("--model") + 1], "example-model")
+            self.assertEqual(args[args.index("--effort") + 1], "xhigh")
+            for source in (None, str(uuid4())):
+                self.assertFalse({"--model", "--effort"}.intersection(side.command(agent, source)))
+
+    def test_bad_model_or_effort_fails_closed(self):
+        for entry in (
+            'model=""',
+            'model="--resume"',
+            'model="a --tools"',
+            'effort="fast"',
+            'effort="ultra"',
+        ):
+            cfg = self.home / ".config/agent-remote-mcp/chief.toml"
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text(f'enabled=true\nagent="claude"\n{entry}\n')
+            cfg.chmod(0o600)
+            self.assertEqual(Chief().mode(), "unavailable")
+
     def test_concurrent_claim_retention_and_project_scope(self):
         self.inbox.record("example", "a", "input", "Old event")
         first = self.setup_chief()

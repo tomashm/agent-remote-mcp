@@ -8,9 +8,9 @@ from collections import defaultdict, deque
 from datetime import date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from . import side
 from .attention import Attention
@@ -23,10 +23,18 @@ from .projects import get_project
 class Settings(BaseModel, extra="forbid"):
     enabled: StrictBool = False
     agent: Literal["claude", "codex"] = "claude"
+    model: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/+\[\]-]{0,199}$")
+    effort: Literal["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] | None = None
     include_replies: StrictBool = False
     adaptive_cache: StrictBool = True
     read_weight: float = Field(default=0.1, gt=0, le=1)
     write_weight: float = Field(default=1.25, ge=1, le=3)
+
+    @model_validator(mode="after")
+    def validate_effort(self) -> Self:
+        if self.agent == "claude" and self.effort in ("ultra", "persistent"):
+            raise ValueError("This effort level requires Codex.")
+        return self
 
 
 class Cache:
@@ -289,6 +297,17 @@ class Chief:
                 db.execute("UPDATE chief_cursor SET seq=? WHERE root=?", (row["seq"], row["root"]))
         return rows
 
+    def query(self, prompt: str, timeout: int = 25) -> tuple[str, dict]:
+        return side.query(
+            self.settings.agent,
+            Path("/"),
+            POLICY + prompt,
+            model=self.settings.model,
+            effort=self.settings.effort,
+            timeout=timeout,
+            cancel=self.stopped,
+        )
+
     def ask(self, question: str, project: str | None) -> dict:
         validate_prompt(question)
         daily = self.log(date.today(), project, 0)
@@ -297,12 +316,8 @@ class Chief:
         if not daily["count"]:
             return {"mode": "active", "advice": "No events recorded today."}
         try:
-            answer, _ = side.query(
-                self.settings.agent,
-                Path("/"),
-                POLICY + json.dumps({"question": question, "today": daily}, ensure_ascii=False),
-                timeout=25,
-                cancel=self.stopped,
+            answer, _ = self.query(
+                json.dumps({"question": question, "today": daily}, ensure_ascii=False)
             )
         except ValueError:
             return {"mode": "unavailable", "next_step": "Check sessions and receipts directly."}
@@ -336,9 +351,8 @@ class Chief:
                         pass
                 data.append(item)
             self.cache.due = None
-            prompt = POLICY + json.dumps({"project": project, "events": data}, ensure_ascii=False)
-            answer, usage = side.query(
-                self.settings.agent, Path("/"), prompt, timeout=25, cancel=self.stopped
+            answer, usage = self.query(
+                json.dumps({"project": project, "events": data}, ensure_ascii=False)
             )
             with database() as db:
                 db.execute(
@@ -366,13 +380,7 @@ class Chief:
                     due, self.cache.due = self.cache.due, None
                     roots = self.roots()
                     if roots and time.monotonic() < due + 20:
-                        _, usage = side.query(
-                            self.settings.agent,
-                            Path("/"),
-                            POLICY + "KEEP",
-                            timeout=12,
-                            cancel=self.stopped,
-                        )
+                        _, usage = self.query("KEEP", timeout=12)
                         self.cache.renewed(usage)
             except (ValueError, OSError, KeyError, TypeError, AttributeError, sqlite3.Error):
                 self.error = True

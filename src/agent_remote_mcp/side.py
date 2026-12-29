@@ -19,11 +19,19 @@ NOTICE = (
 )
 
 
-def command(agent: Agent, source: str | None) -> list[str]:
+def command(
+    agent: Agent, source: str | None, *, model: str | None = None, effort: str | None = None
+) -> list[str]:
+    selection = []
+    if model:
+        selection.extend(("--model", model))
+    if effort:
+        selection.extend(("--effort", effort))
     if agent == "claude":
         return [
             "claude",
             "-p",
+            *selection,
             "--output-format",
             "json",
             "--restricted",
@@ -40,6 +48,7 @@ def command(agent: Agent, source: str | None) -> list[str]:
         return [
             "codex",
             "exec",
+            *selection,
             "--sandbox",
             "read-only",
             "--ignore-user-config",
@@ -78,13 +87,15 @@ def query(
     prompt: str,
     *,
     source: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
     timeout: float = 35,
     cancel: threading.Event | None = None,
 ) -> tuple[str, dict]:
     """Use only fixed CLI arguments. Never inherit ordinary launch permission flags."""
     if source is not None and uuid(source) != source:
         raise ValueError("Expected a native conversation UUID.")
-    args = command(agent, source)
+    args = command(agent, source, model=model, effort=effort)
     if not LIMIT.acquire(blocking=False):
         raise ValueError("Side questions are busy. Try again later.")
     try:

@@ -40,16 +40,21 @@ agent = "claude"
 model = "sonnet"
 effort = "high"
 include_replies = false
+private_projects = []
 adaptive_cache = true
 ```
 
 Choose `claude` or `codex`. Both `model` and `effort` are optional. Omit either to keep the isolated CLI's default for that setting. Use a model ID or alias that your CLI accepts. Choose a supported effort level from `low`, `medium`, `high`, `xhigh` or `max`. Codex also accepts `ultra` and `persistent` on compatible models. These settings apply to the coordinator's automatic briefings, answers and cache renewals. Builders and side questions keep their own settings.
 
-Enabling the coordinator allows that CLI to send project names, session IDs and short event summaries from all configured projects to its model provider. Messages sent through the server trigger activity without copying the instruction. Set `include_replies = true` to also include up to 400 characters of the latest reply after a turn ends. Advice can reflect that content.
+Enabling the coordinator allows its CLI to send project names, session IDs and event types to the model provider. Put project names in `private_projects` to exclude them from coordination. Keep private details out of questions sent to `ask_chief`.
 
-The local monitor detects turn endings, requests for input and overdue deliveries. A fast external turn can finish between observations. The worker groups new events by project and records each decision before requesting advice. Overlapping servers share the same event cursor. A failed request leaves the record intact and does not repeat the action. Routine local checks and delivery receipts use no model calls. Existing [notification settings](notifications.md) control pushes.
+Set `include_replies = true` for short local summaries of observed completions. The server recognizes a fixed vocabulary in English and Norwegian. For example, a reply about editing an endpoint and passing tests can yield “edits, tests passed, API”. These are reported topics. Check the builder for exact results. Unknown topics, terminal output, one-shot helpers, disposable forks, truncated replies and replies marked private are skipped. The coordinator gets no raw replies, questions from the decision inbox, file names or message bodies.
 
-Ask “What needed review today?” The tool `chief_log(day, project, offset)` defaults to today in server local time and all configured projects. It returns totals, up to three recent highlights and 25 records per page, newest first. Each entry identifies the session, event, decision, reason and action. One batch's advice appears on its last entry. For another day use `YYYY-MM-DD`. The optional `ask_chief(question, project)` sends today's digest and latest 25 records to the chosen model on demand.
+If two sessions in the same project report edits mentioning the same relative file path within 30 minutes, the coordinator flags possible overlap for review. This is a hint. The server compares paths in memory and forgets them on restart. It never changes either session.
+
+Routine completions, new messages and delivery receipts cost no model calls. A project with a failure, blocker, decision, overdue delivery or possible overlap gets one automatic advice request per batch with up to four recent work summaries. A fast external turn between scans can go unseen. Overlapping servers share an event cursor. A failed request leaves the record intact. Existing [notification settings](notifications.md) control pushes.
+
+Ask “What needed review today?” The tool `chief_log(day, project, offset)` defaults to today in server local time and all configured projects. It returns totals, up to three recent highlights and 25 records per page, newest first. With reply summaries enabled the digest includes the twelve most frequent topic combinations and twelve recent session summaries. Each entry identifies the session, event, decision, reason and action. Batch advice appears on the last entry that needed review. For another day use `YYYY-MM-DD`. The optional `ask_chief(question, project)` sends today's digest and latest 25 records to the chosen model on demand.
 
 The private log shares `decisions.sqlite3` and the [attention history settings](notifications.md#find-the-source-of-an-alert). Retention defaults to seven days. Setting `retention_days = 0` disables coordination. With `include_summary = false`, the worker keeps only structured records and skips automatic model calls. Turning the coordinator off leaves unexpired records readable.
 

@@ -460,6 +460,86 @@ print(json.dumps(dict(type='turn.completed',usage=dict(cached_input_tokens=500))
             chief.brief(rows)
             query.assert_called_once()
 
+    def test_local_outcomes_overlap_and_bounded_daily_context(self):
+        chief = self.setup_chief(include_replies=True, agent="codex", effort="xhigh")
+        reply = {"text": "Updated src/routes.py for the API. Tests passed. Opaque text."}
+        job = Job("codex", self.root, "Hidden title", state="idle")
+        job.replies.append(reply)
+        self.hub.direct.jobs[job.id] = job
+        with patch.object(side, "query", return_value=("Check concurrent work", {})) as query:
+            self.inbox.record("example", job.id, "completed", "Turn completed")
+            self.inbox.record("example", job.id, "notification", "Opaque notification")
+            chief.brief(chief.claim())
+            query.assert_not_called()
+            daily = chief.log(date.today(), None, 0)
+            self.assertEqual(daily["entries"][1]["summary"], "edits, tests passed, API")
+            self.assertNotIn("Opaque", json.dumps(daily))
+            self.assertNotIn("routes.py", json.dumps(daily))
+            other = Job("claude", self.root, "Other title", state="idle")
+            other.replies.append({"text": "Endret src/routes.py. Tester feilet."})
+            self.hub.direct.jobs[other.id] = other
+            self.inbox.record("example", other.id, "completed", "Turn completed")
+            chief.brief(chief.claim())
+            query.assert_called_once()
+            self.assertIn("possible_overlap_with", query.call_args.args[2])
+            self.assertIn("tests failed", query.call_args.args[2])
+            self.assertIn("tests passed", query.call_args.args[2])
+            self.assertEqual(query.call_args.kwargs["effort"], "xhigh")
+            day = chief.log(date.today(), "example", 0)
+            self.assertEqual(day["entries"][0]["decision"], "review")
+            self.assertIn(job.id, day["entries"][0]["action"])
+            self.assertEqual(len(day["daily_summary"]["work"]), 2)
+            with patch.object(chief, "mode", return_value="active"):
+                chief.ask("Summarize the day", None)
+            for call in query.call_args_list:
+                for text in ("routes.py", "Opaque", "Hidden title", "Other title"):
+                    self.assertNotIn(text, call.args[2])
+            self.assertIn("tests passed", query.call_args.args[2])
+            self.inbox.history.include_summary = False
+            chief.claim()
+            self.assertNotIn("tests passed", json.dumps(chief.log(date.today(), None, 0)))
+            with database() as db:
+                self.assertFalse(db.execute("SELECT * FROM chief_reports").fetchall())
+
+    def test_no_private_stale_fork_or_terminal_text_in_coordinator(self):
+        chief = self.setup_chief(include_replies=True, private_projects=("other",))
+        self.inbox.record("other", "b", "completed", "Hidden")
+        self.assertEqual(chief.claim(), [])
+        self.assertEqual(chief.log(date.today(), "other", 0)["count"], 0)
+        report = {"id": "a", "project": "example", "state": "idle"}
+        answer = {"text": "Updated src/example.py, tests passed"}
+        with (
+            patch.object(self.hub, "read") as read,
+            patch.object(side, "query", return_value=("Review", {})) as query,
+        ):
+            for change in (
+                {"private": True},
+                {"one_shot": True},
+                {"route": "fork"},
+                {"state": "working"},
+                {"id": "b"},
+                {"project": "other"},
+                {"replies": [answer | {"source": "terminal"}]},
+                {"replies": [answer | {"source": "fork"}]},
+                {"replies": [answer | {"time": "2000-01-01T00:00:00Z"}]},
+                {"replies": [answer | {"truncated": True}]},
+                {"replies": [{"text": "[private] Updated documentation"}]},
+                {"replies": [{"text": "API key in credentials, tests passed"}]},
+            ):
+                read.return_value = report | {"replies": [answer]} | change
+                self.inbox.record("example", "a", "completed", "Turn completed")
+                chief.brief(chief.claim())
+            query.assert_not_called()
+            self.assertFalse(chief.log(date.today(), None, 0)["daily_summary"]["work"])
+            self.inbox.record("example", "a", "decision", "Hidden question")
+            chief.brief(chief.claim())
+            self.assertNotIn("Hidden", query.call_args.args[2])
+            self.inbox.history.include_summary = False
+            self.inbox.record("example", "a", "completed", "Turn completed")
+            read.reset_mock()
+            chief.brief(chief.claim())
+            read.assert_not_called()
+
 
 class CacheTests(unittest.TestCase):
     def test_only_moderate_recent_activity_can_renew_once(self):

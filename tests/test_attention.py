@@ -320,6 +320,39 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("Private answer", text)
                 self.assertNotIn("Private answer", json.dumps(await self.call("what_needs_me")))
 
+    async def test_automatic_follow_through_is_the_default(self):
+        self.enable_alerts()
+        control = {
+            "send_message",
+            "ask_session",
+            "spawn_agent",
+            "ask_helper",
+            "follow_up",
+            "wait_for_events",
+            "notify_when_done",
+        }
+        for server, tools in (
+            (self.server, control),
+            (build_server(self.hub, read_only=True), set()),
+        ):
+            descriptions = {t.name: t.description for t in await server.list_tools()}
+            guidance = {"instructions": server.instructions}
+            for name in tools | {"read_session", "wait_for_session"}:
+                guidance[name] = descriptions[name]
+            for source, text in guidance.items():
+                with self.subTest(source=source):
+                    assert text is not None
+                    self.assertIn("When you expect a reply, follow up automatically", text)
+                    self.assertIn(
+                        "wait_for_session or your own wait function, then call read_session", text
+                    )
+                    self.assertIn("Never ask the user to remind you", text)
+                    self.assertIn("If you cannot follow up automatically, tell the user", text)
+        result = await self.call("send_message", session_id=self.sid, text="test")
+        self.assertIn("follow up automatically", result["notification_hint"])
+        self.assertIn("then call read_session", result["notification_hint"])
+        self.sent.assert_called_once()
+
     async def test_client_guidance_and_screen_privacy(self):
         self.enable_alerts()
         for tool in await self.server.list_tools():

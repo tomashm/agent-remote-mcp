@@ -69,7 +69,9 @@ The session must be idle with an empty prompt in [cmux or Herdr](adapters.md). C
 
 ## Waiting for a reply
 
-The client receives no automatic completion callback. Before promising a spoken update, wait with `wait_for_session(session_id=launch_id)`, keep renewing `wait_for_events` with its cursor, or schedule a real recheck. For a phone alert, [register a watch](notifications.md#follow-a-session-or-message). A push cannot wake the conversation.
+When a reply is expected, the client should follow up automatically. Use `wait_for_session` or the client's own wait function, then call `read_session` with the same session ID and any returned message ID. For a launch, use `session_id=launch_id`. If the reply is still pending, repeat within the user's time limit. Report a blocker or failure as soon as it appears. A fork result is final.
+
+If the client cannot continue automatically, it should say so without asking the user for a reminder. For a phone alert, [register a watch](notifications.md#follow-a-session-or-message). A push cannot wake the conversation.
 
 Check `delivery` and `delivery_note` after `send_message`. A queued message has not been delivered yet. A submission alone does not prove pickup. Use the same `message_id` with `read_session` or `wait_for_session` to check a cmux receipt. Never replay the task to wake an agent. See [delivery fallbacks](spawn.md#delivery-fallbacks).
 

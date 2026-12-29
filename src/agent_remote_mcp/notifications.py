@@ -19,6 +19,12 @@ from .backend import timestamp, validate_prompt
 from .config import private_config
 from .sessions import Sessions
 
+FOLLOW_THROUGH = (
+    "When you expect a reply, follow up automatically. Use wait_for_session or your own "
+    "wait function, then call read_session. Never ask the user to remind you. "
+    "If you cannot follow up automatically, tell the user."
+)
+
 
 class Command(BaseModel, extra="forbid"):
     type: Literal["command"]
@@ -241,7 +247,7 @@ class Notifications:
             "message_id": message_id,
             "watching": True,
             "notification_hint": "User alert armed until server shutdown. No automatic client "
-            "notification. Use wait_for_session or wait_for_events for a spoken update.",
+            "notification. " + FOLLOW_THROUGH,
         }
 
     def run(self) -> None:

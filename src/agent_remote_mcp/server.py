@@ -111,6 +111,7 @@ class SessionList(BaseModel):
 
 
 class Details(SessionInfo):
+    helper_attempts: list[str] | None = None
     notification_hint: str = FOLLOW_THROUGH
     screen_hint: str = SCREEN_HINT
     replies: list[Reply]
@@ -449,7 +450,11 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
             result["screen_hint"] += (
                 " Check what_needs_me before follow_up. Never resend a possibly submitted message."
             )
-            if helpers.computer_use:
+            if result.get("recovery", {}).get("helper_session_id"):
+                result["screen_hint"] += (
+                    " Check recovery.helper_session_id before asking another helper."
+                )
+            elif helpers.computer_use:
                 result["screen_hint"] += (
                     " For unresolved cases use ask_helper with an authorized same-project agent."
                 )
@@ -673,6 +678,8 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         Queued means not delivered yet. Report delivery_note and check the original message ID.
         Check recovery for cmux or Herdr checks, then read_session with include_screen=true
         if needed. Only a verified idle prompt can be nudged. Never resend uncertain work.
+        If enabled, inconclusive sends can start a screen helper and incur usage. Wait on
+        recovery.helper_session_id for its report and helper_attempts before requesting more help.
         Never approves prompts. Do not announce the send or repeat or summarize the message.
         Acknowledge briefly. A leading slash command such as /rename Demo goes directly
         to an idle cmux or Herdr agent. In cmux, /rename also names the tab and any

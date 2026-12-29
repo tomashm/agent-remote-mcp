@@ -5,8 +5,9 @@ import stat
 import sys
 import tomllib
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import BaseModel, Field, RootModel, StrictBool
+from pydantic import BaseModel, Field, RootModel, StrictBool, field_validator
 
 from .backend import Agent
 
@@ -27,13 +28,23 @@ def private_config[T: BaseModel](name: str, schema: type[T]) -> T | None:
             raise ValueError(f"Invalid {name} configuration at {path}.") from None
 
 
+type HelperSession = Annotated[str, Field(pattern=r"^(claude|codex|agy)/[\w:./-]+$")]
+
+
 class Helpers(BaseModel, extra="forbid"):
     computer_use: StrictBool = True
-    screen_helpers: tuple[str, ...] = ()
+    screen_helpers: tuple[Agent, ...] | tuple[HelperSession, ...] = ("claude", "codex", "agy")
     prefer_claude_chrome: StrictBool = True
     guide_agents: StrictBool = False
     one_shot_minutes: int = Field(default=60, ge=1, le=10080, strict=True)
     idle_minutes: int | None = Field(default=None, ge=1, le=10080, strict=True)
+
+    @field_validator("screen_helpers")
+    @classmethod
+    def distinct_helpers(cls, helpers: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(helpers)) != len(helpers):
+            raise ValueError("List each screen helper once.")
+        return helpers
 
     def instructions(self) -> str:
         guide = (
@@ -42,6 +53,12 @@ class Helpers(BaseModel, extra="forbid"):
             "submit a draft or decide a menu choice for the user."
         )
         if self.computer_use:
+            if self.screen_helpers:
+                guide += (
+                    " An inconclusive send can automatically request a screen inspection. "
+                    "If recovery.helper_session_id is present, wait for that session before "
+                    "asking another helper. An observation cannot confirm delivery."
+                )
             guide += (
                 " If the user is away and these paths cannot unblock the session, use ask_helper "
                 "with an existing agent with computer use or start one with spawn_agent only within the user's "

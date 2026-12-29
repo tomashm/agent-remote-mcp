@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mcp.server.fastmcp.exceptions import ToolError
+from test_direct import install_stubs
 
 from agent_remote_mcp import cmux, herdr
 from agent_remote_mcp.backend import DeliveryUnconfirmed, Live, Startup, Terminal
@@ -29,6 +30,8 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
         self.config = home / ".config/agent-remote-mcp"
         self.config.mkdir(parents=True)
         self.hub = Sessions({self.root.name: self.root}, "cmux")
+        self.addCleanup(self.hub.direct.close)
+        self.enterContext(patch.dict(os.environ, PATH=str(home / "bin")))
         self.agent = Live(
             "codex",
             "thread",
@@ -348,6 +351,61 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Private screen", json.dumps(details))
             self.assertIsNone(details["screen"])
         self.sent.assert_not_called()
+
+    async def test_automatic_inspection_uses_installed_clis_in_order_for_both_adapters(self):
+        env = install_stubs(self.root)
+        env.pop("HOME")
+        env["TEST_OBSERVATIONS"] = '{"claude":"UNAVAILABLE","codex":"WORKING","agy":"MENU"}'
+        self.enterContext(patch.dict(os.environ, env))
+        self.screen.return_value = ""
+        args = {"session_id": self.sid, "text": "private task"}
+        result = await self.call("send_message", **args)
+        self.assertEqual(result["delivery"], "queued")
+        self.assertEqual(result["recovery"]["helper_delivery"], "started")
+        sid = result["recovery"]["helper_session_id"]
+        answer = await self.call("wait_for_session", session_id=sid, timeout_seconds=5)
+        self.assertEqual(answer["helper_attempts"], ["claude unavailable", "codex reported"])
+        self.assertIn("busy", answer["replies"][0]["text"])
+        self.assertEqual(self.sent.call_count, 1)
+        again = await self.call("send_message", **args)
+        self.assertFalse(again["recovery"]["helper_session_id"])
+        self.assertEqual(len(self.hub.direct.jobs), 1)
+
+        path = self.config / "helpers.toml"
+        path.write_text('screen_helpers = ["agy", "codex"]')
+        path.chmod(0o600)
+        self.server = build_server(self.hub)
+        other = replace(self.agent, uid="other", terminal=Terminal("herdr", "tab", "work", True))
+        self.live[other.id] = (other, self.root)
+        with (
+            patch.object(herdr, "message", side_effect=DeliveryUnconfirmed("Unconfirmed")),
+            patch.object(herdr, "screen", return_value=""),
+            patch.object(herdr, "prompt_view", return_value=""),
+        ):
+            receipt = await self.call("send_message", session_id=other.id, text="private task")
+        self.assertEqual(receipt["delivery"], "unknown")
+        sid = receipt["recovery"]["helper_session_id"]
+        answer = await self.call("wait_for_session", session_id=sid, timeout_seconds=5)
+        self.assertEqual(answer["helper_attempts"], ["agy reported"])
+        self.assertIn("menu", answer["replies"][0]["text"])
+
+    async def test_missing_clis_disabled_helpers_and_invalid_settings(self):
+        self.screen.return_value = ""
+        args = {"session_id": self.sid, "text": "test"}
+        result = await self.call("send_message", **args)
+        self.assertIn("No configured helper CLI", result["recovery"]["next_step"])
+        self.assertFalse(self.hub.direct.jobs)
+        path = self.config / "helpers.toml"
+        path.touch(mode=0o600)
+        for config in ("computer_use = false", "screen_helpers = []"):
+            path.write_text(config)
+            self.server = build_server(self.hub)
+            result = await self.call("send_message", **args)
+            self.assertNotIn("screen helper lookup", result["recovery"]["attempts"])
+        for invalid in ('"other"', '"agy", "agy"', '"claude", "codex/helper"'):
+            path.write_text(f"screen_helpers = [{invalid}]")
+            with self.assertRaisesRegex(ValueError, "Invalid helpers configuration"):
+                build_server(self.hub)
 
     async def test_automatic_helper_is_read_only_scoped_and_throttled(self):
         helper = replace(self.agent, uid="helper", terminal=Terminal("cmux", "other", "work", True))

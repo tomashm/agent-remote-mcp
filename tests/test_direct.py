@@ -41,6 +41,13 @@ if agent == "codex":
     assert args.pop() == "-"
 assert args == base or args == base + [flag, uid], args
 answer = ("continued " if args != base else "first ") + prompt
+if "TEST_OBSERVATIONS" in os.environ:
+    assert "private task" not in prompt
+    answer = json.loads(os.environ["TEST_OBSERVATIONS"])[agent]
+    if answer == "hang":
+        time.sleep(30)
+    if answer == "exit":
+        sys.exit(2)
 if prompt == "busy":
     Path("fixture.pid").write_text(str(os.getpid()))
     time.sleep(30)
@@ -124,6 +131,50 @@ class NativeTests(unittest.TestCase):
                 return result
             time.sleep(0.01)
         self.fail("CLI stand-in did not finish")
+
+    def test_inspection_skips_missing_and_unusable_clis_under_one_handle(self):
+        (self.root / "bin/claude").unlink()
+        self.cli.spawn_args = {"agy": ("--extra",), "codex": ("--extra",)}
+        self.cli.context_projects.add(self.root.name)
+        for failure in ("exit", "UNAVAILABLE", "private text"):
+            responses = json.dumps({"codex": failure, "agy": "LOGIN"})
+            with self.subTest(failure=failure), patch.dict(os.environ, TEST_OBSERVATIONS=responses):
+                job = self.cli.inspect_screen(self.root, AGENTS, "inspect")
+                self.assertEqual(job["attempts"], ["claude unavailable", "codex started"])
+                details = self.finished(job["id"])
+                self.assertEqual(details["state"], "idle")
+                self.assertTrue(details["one_shot"])
+                self.assertEqual(details["agent"], "agy")
+                self.assertEqual(
+                    details["helper_attempts"],
+                    ["claude unavailable", "codex unavailable", "agy reported"],
+                )
+                self.assertIn("sign in", details["replies"][0]["text"])
+                self.assertNotIn("private text", json.dumps(details))
+                self.assertNotIn("inspect", str(self.cli.conversations(self.root, job["id"])))
+
+    def test_inspection_timeout_falls_through_but_interrupt_stops_the_chain(self):
+        responses = json.dumps({"claude": "hang", "codex": "IDLE"})
+        with (
+            patch.dict(os.environ, TEST_OBSERVATIONS=responses),
+            patch("agent_remote_mcp.direct.INSPECTION_TIMEOUT", 1),
+        ):
+            sid = self.cli.inspect_screen(self.root, AGENTS, "test")["id"]
+            row = self.finished(sid)
+            self.assertEqual(row["helper_attempts"], ["claude unavailable", "codex reported"])
+            sid = self.cli.inspect_screen(self.root, AGENTS, "test")["id"]
+            self.cli.interrupt(sid)
+            self.assertEqual(self.finished(sid)["state"], "interrupted")
+            self.assertEqual(self.cli.jobs[sid].agent, "claude")
+
+    def test_inspection_stops_after_last_configured_agent(self):
+        with patch.dict(os.environ, TEST_OBSERVATIONS='{"codex":"private text","agy":"IDLE"}'):
+            sid = self.cli.inspect_screen(self.root, ("codex",), "test")["id"]
+            row = self.finished(sid)
+            self.assertEqual(row["state"], "failed")
+            self.assertEqual(row["helper_attempts"], ["codex unavailable"])
+            self.assertNotIn("private text", json.dumps(row))
+            self.assertFalse(row["replies"])
 
     def test_start_and_resume_exact_native_conversations(self):
         for agent in AGENTS:

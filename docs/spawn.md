@@ -14,7 +14,7 @@ extra_args = ["--sandbox", "workspace-write"]
 extra_args = ["--effort", "medium"]
 ```
 
-Each array item is one literal argument. Leave prompt input, output format, working directory and resume IDs to the server. Flags apply to interactive launches and background turns, including resumed background turns. Existing terminals keep their own settings. MCP clients cannot supply or override these flags.
+Each array item is one literal argument. Leave prompt input, output format, working directory and resume IDs to the server. Flags apply to interactive launches and background turns, including resumed background turns. Automatic screen inspections skip these flags. Existing terminals keep their own settings. MCP clients cannot supply or override these flags.
 
 Keep secrets out of arguments. The initial task for an interactive cmux session can be visible to local process monitors.
 
@@ -22,20 +22,30 @@ Keep secrets out of arguments. The initial task for an interactive cmux session 
 
 For unknown state or uncertain delivery, the server checks the bound terminal. If the first view fails, it tries the cmux render grid or Herdr ANSI view for diagnostics. These alternate views stay local. A resumed Codex session without lifecycle tracking can receive a fixed inbox nudge only after the server verifies the queued message, foreground process, workspace, surface and empty composer. It never replays the task or answers a menu.
 
-Create `~/.config/agent-remote-mcp/helpers.toml` with permissions `600` and restart the server to change these defaults.
+### Automatic screen helpers
+
+If a send remains inconclusive, the server can start a one-shot inspection in the same project. It tries Claude Code, Codex and agy in that order. It skips missing executables and moves on after a launch failure, an unusable answer or a 60-second timeout. The first recognized observation ends the check. Each CLI needs access to the target terminal in background mode.
+
+To change the order, create `~/.config/agent-remote-mcp/helpers.toml` with permissions `600` and restart the server. This example tries Codex first and omits agy.
 
 ```toml
 computer_use = true
-screen_helpers = []
+screen_helpers = ["codex", "claude"]
 prefer_claude_chrome = true
 guide_agents = false
 ```
 
-To authorize automatic inspection after inconclusive delivery, put exact session IDs from `list_sessions` in `screen_helpers`. Choose trusted agents with screen access. The server asks an idle helper in the same project to inspect only the target surface, at most once per target every five minutes. The request excludes the original message and asks for no clicks or typing. This can consume agent usage. The helper retains its own permissions. Read its reply using `recovery.helper_session_id`. Read-only MCP calls never contact a helper.
+Set `screen_helpers = []` to disable automatic inspection. To use existing sessions exclusively, set `screen_helpers` to exact IDs from `list_sessions`, for example `["claude/example", "codex/review"]`. The server checks idle helpers in the same project in order. A queued or uncertain handoff stops the search to avoid duplicate requests. Keep CLI names and session IDs in separate configurations.
+
+Each attempt can consume agent usage. The server limits inspections to one sequence per target every five minutes. It sends the target identity and instructions to inspect only that terminal, excluding the original message. Helpers are instructed to avoid clicks, typing and approvals. Their own permissions and privacy settings apply. Read-only MCP calls never contact a helper.
+
+Use `wait_for_session` with `session_id=recovery.helper_session_id`. Automatic CLI attempts share this ID. Check `helper_attempts` and the final reply or error. The server returns a fixed status description and discards free-form CLI output. An observation cannot confirm delivery.
+
+### Manual help
 
 With your authorization, `ask_helper(session_id, helper_session_id)` sends a diagnostic request to another idle agent in the same project. Verify that the helper has screen access first. For an ordinary numbered menu, supply the exact `question` and your chosen label as `choice` from `what_needs_me`. The server rechecks the menu and instructs the helper to verify it again before acting. A receipt tracks the request to the helper. Check the original session to confirm the result.
 
-Set `computer_use = false` to remove the tool and its guidance, or `prefer_claude_chrome = false` to leave the browser choice open. These settings grant no permissions, install no browser integration and start no agents automatically.
+Set `computer_use = false` to disable both automatic checks by helpers and `ask_helper`. Set `prefer_claude_chrome = false` to leave the browser choice open. These settings grant no permissions and install no browser integration.
 
 Set `guide_agents = true` to append [decision inbox](decisions.md) instructions to new tasks started by a loopback HTTP server. Install `agent-remote` on the agents' path. The hint includes the correct port and access mode without credentials. Existing sessions, stdio and VPN listeners can use the [agent instruction template](decisions.md#agent-instructions).
 

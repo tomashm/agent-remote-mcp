@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -15,6 +16,17 @@ from typing import IO
 
 from .backend import Agent, State, timestamp
 from .projects import get_project
+
+INSPECTION_TIMEOUT = 60
+OBSERVATIONS = {
+    "IDLE": "The agent appears idle. Check the original receipt before retrying.",
+    "WORKING": "The agent appears busy. Wait for a reply.",
+    "DRAFT": "There is a possible draft. Preserve it and ask the user.",
+    "MENU": "The user must choose a menu option.",
+    "APPROVAL": "A local approval is required. Leave it for the user.",
+    "LOGIN": "The user must sign in locally.",
+    "NEEDS_INPUT": "The agent needs input. Check what_needs_me.",
+}
 
 
 def invocation(
@@ -79,6 +91,13 @@ def result(agent: Agent, stream: IO[bytes]) -> tuple[str, str]:
 
 
 @dataclass
+class Inspection:
+    task: str
+    remaining: deque[Agent]
+    attempts: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Job:
     agent: Agent
     root: Path
@@ -93,6 +112,7 @@ class Job:
     error: str | None = None
     one_shot: bool = False
     finished_at: float | None = None
+    inspection: Inspection | None = None
 
     def summary(self) -> dict:
         row = {
@@ -113,6 +133,8 @@ class Job:
         }
         if self.error:
             row["error"] = self.error
+        if self.inspection:
+            row["helper_attempts"] = list(self.inspection.attempts)
         return row
 
 
@@ -208,9 +230,14 @@ class Direct:
             )
 
     def _start(self, job: Job, text: str) -> None:
-        args, payload = invocation(
-            job.agent, job.conversation, text, self.spawn_args.get(job.agent, ())
-        )
+        # Automatic inspection never inherits custom spawn flags or permission overrides.
+        flags = () if job.inspection else self.spawn_args.get(job.agent, ())
+        args, payload = invocation(job.agent, job.conversation, text, flags)
+        if job.inspection:
+            executable = shutil.which(job.agent)
+            if not executable or not os.path.isabs(executable):
+                raise ValueError("No installed helper.")
+            args[0] = executable
         env = {
             k: v
             for k, v in os.environ.items()
@@ -236,12 +263,18 @@ class Direct:
         job.state = "working"
         job.error = None
         job.updated = timestamp()
-        self._remember(job, "user", text)
+        if not job.inspection:
+            self._remember(job, "user", text)
         threading.Thread(target=self._finish, args=(job, process, payload), daemon=True).start()
 
     def _finish(self, job: Job, process: subprocess.Popen[bytes], payload: bytes) -> None:
         assert process.stdin and process.stdout
         response = None
+        timer = (
+            threading.Timer(INSPECTION_TIMEOUT, stop, args=(process,)) if job.inspection else None
+        )
+        if timer:
+            timer.start()
         try:
             with process.stdin:
                 process.stdin.write(payload)
@@ -252,12 +285,30 @@ class Direct:
         finally:
             process.stdout.close()
             code = process.wait()
+            if timer:
+                timer.cancel()
         with self.lock:
             if job.process is not process:
                 return
             job.process = None
             job.finished_at = time.monotonic()
             job.updated = timestamp()
+            if job.inspection:
+                observation = (
+                    OBSERVATIONS.get(response[1].strip().upper()) if response and not code else None
+                )
+                if not observation:
+                    job.inspection.attempts[-1] = f"{job.agent} unavailable"
+                    if not self._next_helper(job):
+                        job.state = "failed"
+                        job.error = (
+                            "No helper could verify the screen. Check the original session locally."
+                        )
+                    return
+                job.inspection.attempts[-1] = f"{job.agent} reported"
+                job.replies.append({"time": job.updated, "text": observation, "truncated": False})
+                job.state = "idle"
+                return
             if code or response is None:
                 job.state = "failed"
                 job.error = f"{job.agent} returned no usable result (exit {code}). Check login, permissions and project trust."
@@ -273,6 +324,35 @@ class Direct:
                     {"time": job.updated, "text": answer[:3000], "truncated": len(answer) > 3000}
                 )
                 job.state = "idle"
+
+    def _next_helper(self, job: Job) -> bool:
+        """Try one CLI at a time under the job lock. Keep the same ID across failures."""
+        check = job.inspection
+        assert check is not None
+        while check.remaining and not self.closed:
+            job.agent = check.remaining.popleft()
+            try:
+                self._start(job, check.task)
+            except ValueError:
+                check.attempts.append(f"{job.agent} unavailable")
+                continue
+            check.attempts.append(f"{job.agent} started")
+            return True
+        return False
+
+    def inspect_screen(self, root: Path, order: tuple[Agent, ...], task: str) -> dict:
+        task += (
+            " Reply with exactly one status word from " + ", ".join(OBSERVATIONS) + ". "
+            "If you cannot verify this screen or lack read access, reply UNAVAILABLE."
+        )
+        check = Inspection(task, deque(order))
+        with self.lock:
+            self._expire()
+            job = Job(order[0], root, "Screen inspection", one_shot=True, inspection=check)
+            if not self._next_helper(job):
+                return {"attempts": check.attempts}
+            self.jobs[job.id] = job
+            return {"attempts": list(check.attempts), "id": job.id}
 
     def spawn(self, root: Path, agent: Agent, task: str, *, one_shot: bool = False) -> dict:
         with self.lock:

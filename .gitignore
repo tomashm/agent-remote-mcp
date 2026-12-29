@@ -9,6 +9,7 @@ api-key
 read-only-key
 allow-control-key
 notifications.toml
+helpers.toml
 spawn.toml
 oauth.sqlite3*
 .DS_Store

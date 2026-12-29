@@ -36,6 +36,8 @@ Enable the connector in a chat and ask “Which sessions need my input?”
 
 With control enabled, ask “What needs me?” The [decision inbox](docs/decisions.md) brings together questions, blocked sessions and unconfirmed deliveries. Agents can receive your answers while a terminal menu or draft stays intact.
 
+Ask a [side question](docs/coordination.md) while Claude Code or Codex keeps working. An optional coordinator can also summarize the day’s events across projects.
+
 ## Interactive sessions with cmux or Herdr
 
 By default, `spawn_agent` starts agents in the background. With [cmux or Herdr](docs/adapters.md#choose-an-adapter), it opens interactive sessions where you can send messages, wait for replies and run [slash commands](docs/tools.md#slash-commands) like `/rename Demo` when the agent is idle.

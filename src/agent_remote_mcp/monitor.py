@@ -35,7 +35,35 @@ def observe(inbox: Decisions, states: dict[tuple[str, str], str], sent: set[str]
                 ).rowcount
                 if finished and state in ("idle", "failed"):
                     kind = "completed" if state == "idle" else "failed"
-                    inbox.event(db, root, sid, kind, "Turn " + kind, push=sid not in sent)
+                    inbox.event(
+                        db,
+                        root,
+                        sid,
+                        kind,
+                        "Turn " + kind,
+                        push=bool(
+                            sid not in sent
+                            and inbox.notifications
+                            and inbox.notifications.config.notify_on_completion
+                        ),
+                    )
+
+
+def overdue(inbox: Decisions, item: dict) -> None:
+    """Track a missed handoff once, independently of any retrying push notification."""
+    root = str(inbox.backend.roots[item["project"]])
+    with database() as db:
+        if db.execute(
+            "INSERT OR IGNORE INTO attention_alerts VALUES(?,?,?)",
+            (root, "overdue:" + item["id"], time.time()),
+        ).rowcount:
+            inbox.event(
+                db,
+                root,
+                item["session_id"] or "launch:" + item["id"],
+                "delivery",
+                f"{item['kind']} delivery {item['status']}",
+            )
 
 
 def reserve_wake(row: sqlite3.Row) -> bool:

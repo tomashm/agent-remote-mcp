@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 import stat
 import sys
+import threading
 import time
 from collections.abc import Generator
 from contextlib import closing, contextmanager
@@ -94,6 +95,7 @@ class Decisions:
     def __init__(self, backend: Sessions, notifications: Notifications | None):
         self.backend = backend
         self.notifications = notifications
+        self.wake: threading.Event | None = None
         self.history = private_config("attention", History) or History()
 
     def record(self, project: str, sid: str, kind: str, text: str) -> None:
@@ -134,6 +136,23 @@ class Decisions:
                    VALUES(?,?,?,?,?,?,?)""",
                 (root, sid, now, kind, summary, message_id, now if push else None),
             )
+            if self.wake:
+                self.wake.set()
+
+    def message_event(self, project: str, sid: str) -> None:
+        """Record activity without copying the instruction or replacing a pending alert."""
+        if not self.wake or not self.history.retention_days:
+            return
+        try:
+            root = get_project(self.backend.roots, project)
+            with database() as db:
+                db.execute(
+                    "INSERT INTO events(root,session,created,kind) VALUES(?,?,?,'message')",
+                    (str(root), sid, time.time()),
+                )
+            self.wake.set()
+        except (sqlite3.Error, ValueError, OSError):
+            print("Could not record message activity.", file=sys.stderr)
 
     def events(self, after: int | None) -> dict:
         """A missing cursor starts at the current end. Each client keeps its own position."""
@@ -233,6 +252,8 @@ class Decisions:
                                WHERE root=? AND session=?""",
                             key,
                         )
+                        if self.wake:
+                            self.wake.set()
                 else:
                     db.execute(
                         "UPDATE last_attention SET blocked=0 WHERE root=? AND session=? AND blocked=1",

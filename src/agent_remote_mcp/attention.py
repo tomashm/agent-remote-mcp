@@ -74,9 +74,10 @@ class Attention:
     def started(self, result: dict) -> dict:
         """Remember fast managed turns even if they finish before the first scan."""
         alerts = self.inbox.notifications
-        if alerts and result.get("state") == "working" and result.get("id"):
-            alerts.remember_start(result["id"])
-            if not alerts.config.notify_on_completion:
+        if result.get("state") == "working" and result.get("id"):
+            if alerts:
+                alerts.remember_start(result["id"])
+            if not self.inbox.wake and not (alerts and alerts.config.notify_on_completion):
                 return result
             key = (str(self.backend.roots[result["project"]]), result["id"])
             try:
@@ -142,6 +143,11 @@ class Attention:
         if started and (error := self.started(started).get("tracking_error")):
             result["tracking_error"] = error
         result = self.track(result)
+        if not idle_in and self.inbox.wake:
+            if started:
+                self.inbox.message_event(started["project"], sid)
+            elif result.get("_root"):
+                self.inbox.message_event(result["_root"].name, sid)
         report = result.get("recovery")
         if (
             report
@@ -452,7 +458,9 @@ class Attention:
                 )
         if alerts:
             self.idle_checks = idle_checks
-        if alerts and alerts.config.notify_on_completion:
+        if (alerts and alerts.config.notify_on_completion) or (
+            sent is not None and self.inbox.wake
+        ):
             for job in self.backend.direct.list_sessions(False):
                 root = self.backend.roots[job["project"]]
                 states[str(root), job["id"]] = job["state"]
@@ -467,6 +475,12 @@ class Attention:
             entry = live.get(item["session_id"])
             if entry and entry[1].name == item["project"]:
                 item["title"] = entry[0].title[:100]
+            if (
+                sent is not None
+                and self.inbox.wake
+                and (item.get("overdue") or item.get("status") == "failed")
+            ):
+                monitor.overdue(self.inbox, item)
         recent = []
         for (project, sid), event in self.inbox.recent(observed).items():
             entry = live.get(sid)
@@ -521,7 +535,7 @@ class Attention:
                     "INSERT OR IGNORE INTO attention_alerts VALUES(?,?,?)", (*key, time.time())
                 ).rowcount
             ]
-        if fresh:
+        if fresh and not self.inbox.wake:
             for item in snapshot["items"]:
                 if (
                     item.get("session_id")
@@ -541,6 +555,7 @@ class Attention:
                             "delivery",
                             item["failure"] or "Answer overdue",
                         )
+        if fresh:
             try:
                 alerts.notify_user(
                     "An agent needs input or delivery is unconfirmed. Ask what needs attention.",

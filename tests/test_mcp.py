@@ -40,6 +40,9 @@ READ = {
 }
 WRITE = {"send_message", "spawn_agent", "interrupt_session", "follow_up", "ask_helper"}
 DECISIONS = {
+    "chief_log",
+    "ask_chief",
+    "fork_session",
     "list_decisions",
     "request_decision",
     "answer_decision",
@@ -771,7 +774,15 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIs(
                             tool.annotations.readOnlyHint,
                             tool.name
-                            in READ | {"list_decisions", "what_needs_me", "wait_for_events"},
+                            in READ
+                            | {
+                                "list_decisions",
+                                "what_needs_me",
+                                "wait_for_events",
+                                "chief_log",
+                                "ask_chief",
+                                "fork_session",
+                            },
                         )
                         self.assertIs(
                             tool.annotations.destructiveHint,

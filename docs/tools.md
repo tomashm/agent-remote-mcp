@@ -48,7 +48,10 @@ These tools require control access. See the [agent instruction template and loca
 
 | Tool | Purpose |
 | --- | --- |
-| `what_needs_me` | Start a spoken briefing. Check `count`, page with `offset` and `limit`, and report warnings. |
+| `what_needs_me` | Start a spoken briefing. Check `count`, `chief_mode` and warnings. Page with `offset` and `limit`. |
+| `fork_session` | Ask a [one-off question](coordination.md) against a builder's saved history. The answer stays with the caller. |
+| `chief_log` | Read the [optional coordinator's](coordination.md#optional-coordinator) daily summary and decisions, optionally by project. |
+| `ask_chief` | Ask for advice based on today's recorded events. Requires an active coordinator. |
 | `wait_for_events` | Follow decisions, reminders, receipts and monitored turns across projects. Start with the briefing’s `event_cursor` and reuse each returned `cursor`. |
 | `follow_up` | On request, use a briefing item's `id` to wake a queued cmux message, resume an overdue decision or dismiss a verified reminder. |
 | `ask_helper` | Ask another idle agent in the same project to inspect a stuck terminal. Optional when [helpers](spawn.md#delivery-fallbacks) are enabled. |

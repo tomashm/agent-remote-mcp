@@ -302,6 +302,7 @@ def main() -> None:
 
     backend = None
     notifications = None
+    chief = None
     try:
         if args.command in ("notify", "decide"):
             mode = Access.CONTROL if args.allow_control else Access.LOCAL
@@ -380,6 +381,7 @@ def main() -> None:
 
         import uvicorn
 
+        from .chief import Chief
         from .config import load_spawn_args
         from .http import authenticated
         from .notifications import Notifications, load_config
@@ -394,15 +396,16 @@ def main() -> None:
             mode = args.access or (Access.READ if remote else Access.LOCAL)
         if mode is not Access.READ:
             backend.direct.spawn_args = load_spawn_args()
+            chief = Chief()
             if settings := load_config():
                 notifications = Notifications(backend, settings)
-                notifications.thread.start()
         server = build_server(
             backend,
             read_only=mode is Access.READ,
             oauth_hostname=args.oauth_hostname if args.command == "serve" else None,
             vpn_host=address if args.command == "serve" and args.vpn is not None else None,
             notifications=notifications,
+            chief=chief,
             decision_cli=(
                 f"agent-remote decide --port {args.port}"
                 + (" --allow-control" if mode is Access.CONTROL else "")
@@ -410,6 +413,10 @@ def main() -> None:
                 else None
             ),
         )
+        if chief:
+            chief.start()
+        if notifications:
+            notifications.thread.start()
         if args.command == "stdio":
             server.run(transport="stdio")
             return
@@ -456,6 +463,8 @@ def main() -> None:
     except (OSError, ValueError) as exc:
         parser.exit(1, f"agent-remote: {exc}\n")
     finally:
+        if chief is not None:
+            chief.close()
         if notifications is not None:
             notifications.close()
         if backend is not None:

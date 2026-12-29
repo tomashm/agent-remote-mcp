@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import cmux, herdr, monitor
-from .backend import AGENTS, Live, choice_visible, startup_prompt, timestamp
+from .backend import AGENTS, Live, NotIdle, choice_visible, startup_prompt, timestamp
 from .decisions import ACK_TIMEOUT, Decisions, database
 from .sessions import describe
 
@@ -133,9 +133,32 @@ class Attention:
             result["follow_up_id"] = uid
         return result
 
+    def question(self, sid: str, question: str) -> dict | None:
+        """None means no delivery was attempted and the caller can use saved history."""
+        if any(session == sid for _, session in self.inbox.pending()):
+            return None
+        root = None
+        if self.backend.direct.owns(sid):
+            job = self.backend.direct.read(sid, 1, False, None)
+            if job["state"] != "idle" or not job["can_send"]:
+                return None
+        else:
+            session, root = self.backend.resolve(sid)
+            if session.state != "idle" or not session.can_send:
+                return None
+        # Keep even a question beginning with a slash out of command mode.
+        text = "Answer this question only. Do not change anything.\n" + question
+        try:
+            result = self.send(sid, text, idle_in=root)
+        except NotIdle:
+            return None
+        if root and self.inbox.wake:
+            self.inbox.message_event(root.name, sid)
+        return result
+
     def send(self, sid: str, text: str, *, idle_in: Path | None = None) -> dict:
         if any(session == sid for _, session in self.inbox.pending()):
-            raise ValueError(
+            raise NotIdle(
                 "This agent is waiting for a decision. Use list_decisions and answer_decision."
             )
         result = self.backend.send(sid, text, idle_in=idle_in)

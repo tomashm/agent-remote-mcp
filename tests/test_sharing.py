@@ -264,7 +264,7 @@ class SharingTests(unittest.TestCase):
                     )
                     self.assertEqual(result.headers["cache-control"], "no-store")
                     self.assertEqual(
-                        len(result.json()["result"]["tools"]), 8 if access is Access.READ else 22
+                        len(result.json()["result"]["tools"]), 4 if access is Access.READ else 18
                     )
                     return json.loads((self.project / "args").read_text())
                 time.sleep(0.03)
@@ -556,6 +556,7 @@ print(json.dumps(result))
             after = tools()
 
         for name in (
+            "ask_session",
             "send_message",
             "spawn_agent",
             "interrupt_session",
@@ -638,7 +639,7 @@ print(json.dumps(result))
                 return response.json()["result"]["tools"]
 
             before = tools(grant["access_token"])
-            self.assertEqual(len(before), 8)
+            self.assertEqual(len(before), 4)
             self.stop(first)
             self.local_server("--oauth-hostname", hostname)
             self.assertEqual(tools(grant["access_token"]), before)

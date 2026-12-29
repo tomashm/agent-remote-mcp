@@ -16,6 +16,10 @@ class DeliveryUnconfirmed(ValueError):
     """The adapter may already have submitted the task."""
 
 
+class NotIdle(ValueError):
+    """Delivery stopped before any input was sent. A private question may still fork."""
+
+
 AGENTS: dict[str, Agent] = {
     "claude": "claude",
     "claude code": "claude",

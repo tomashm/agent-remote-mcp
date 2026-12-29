@@ -13,6 +13,7 @@ from .backend import (
     Agent,
     DeliveryUnconfirmed,
     Live,
+    NotIdle,
     Startup,
     State,
     Terminal,
@@ -228,10 +229,10 @@ def checked_pane(session: Live) -> str:
         not current
         or current.agent != session.agent
         or (current.id != session.id and not (current.pid and current.pid == session.pid))
-        or not current.can_send
-        or current.state != session.state
     ):
         raise ValueError("Not delivered. The live terminal changed. Refresh list_sessions.")
+    if not current.can_send or current.state != session.state:
+        raise NotIdle("Not delivered. The live terminal changed. Refresh list_sessions.")
     return pane
 
 
@@ -253,7 +254,7 @@ def message(session: Live, text: str) -> dict:
     ):
         draft = ""
     if choice_visible(view) or draft != "":
-        raise ValueError(
+        raise NotIdle(
             "Not delivered. Cannot verify an empty Herdr prompt. No input sent. "
             "Check read_session with include_screen=true and preserve any draft."
         )

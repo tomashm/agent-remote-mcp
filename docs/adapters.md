@@ -6,7 +6,7 @@ Run the server from a project you trust. For remote access, use the [fixed URL s
 
 - `--project /path/to/repo` selects a directory. Repeat for more projects. Names must be unique. The default is the current directory.
 - `--live` adds projects with active sessions under `~/projects` at startup. The server uses the nearest Git root or the exact directory outside Git. Hook reports alone never add a project.
-- `--read-only` exposes eight inspection tools. This is the default for `--online` and `--vpn`. Session replies, code and terminal output can still contain secrets.
+- `--read-only` exposes four inspection tools. This is the default for `--online` and `--vpn`. Session replies and terminal output can still contain secrets.
 - `--allow-control` enables sending, interrupting and launching agents over HTTP with a separate key. Keep the project list small.
 
 ## Choose an adapter

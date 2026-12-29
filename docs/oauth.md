@@ -66,8 +66,8 @@ The server embeds a 64 px PNG in `serverInfo.icons`. With OAuth enabled, it also
 
 ## Access and privacy
 
-Anyone with a valid key and a route to the server can use its tools. Limit [which projects you share](adapters.md#select-projects). The list scopes direct reads, session selection and launch directories. Agents run with their own permissions and [spawn flags](spawn.md). They can edit files and incur usage charges.
+Anyone with a valid key and a route to the server can use its tools. Limit [which projects you share](adapters.md#select-projects). The list scopes session selection and launch directories. Agents run with their own permissions and [spawn flags](spawn.md). They can edit files and incur usage charges.
 
-Direct source reads use tracked working copies at Git roots and skip hidden paths, common credential names, symlinks, binary files and files above 1 MiB. Code, replies and terminal output may still contain secrets. Requested data passes through the client service and any HTTPS provider.
+Ask a project agent to inspect code. The MCP server exposes no direct file browser or code search. Agent replies and terminal output may still contain code and secrets. Requested data passes through the client service and any HTTPS provider.
 
 [Quick start](../README.md) · [Troubleshooting](troubleshooting.md)

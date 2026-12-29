@@ -33,16 +33,18 @@ READ = {
     "list_sessions",
     "read_session",
     "wait_for_session",
-    "list_files",
-    "read_file",
-    "git_status",
-    "search_code",
 }
-WRITE = {"send_message", "spawn_agent", "interrupt_session", "follow_up", "ask_helper"}
+WRITE = {
+    "ask_session",
+    "send_message",
+    "spawn_agent",
+    "interrupt_session",
+    "follow_up",
+    "ask_helper",
+}
 DECISIONS = {
     "chief_log",
     "ask_chief",
-    "fork_session",
     "list_decisions",
     "request_decision",
     "answer_decision",
@@ -781,7 +783,6 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                                 "wait_for_events",
                                 "chief_log",
                                 "ask_chief",
-                                "fork_session",
                             },
                         )
                         self.assertIs(
@@ -792,7 +793,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(projects.isError)
                     self.assertIn("sample", str(projects.structuredContent))
                     for name, args in [
-                        ("read_file", {"project": "unknown", "path": "a"}),
+                        ("ask_session", {"session_id": "abc", "question": "   "}),
                         ("read_session", {"session_id": "abc", "replies": 500}),
                         ("wait_for_session", {"session_id": "abc", "timeout_seconds": 0}),
                         ("wait_for_session", {"session_id": "abc", "timeout_seconds": 51}),

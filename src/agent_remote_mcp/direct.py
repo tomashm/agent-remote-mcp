@@ -14,7 +14,7 @@ from pathlib import Path
 from secrets import token_hex
 from typing import IO
 
-from .backend import Agent, State, timestamp
+from .backend import Agent, NotIdle, State, timestamp
 from .projects import get_project
 
 INSPECTION_TIMEOUT = 60
@@ -368,7 +368,7 @@ class Direct:
         with self.lock:
             job = self._find(session_id)
             if job.process:
-                raise ValueError("This agent is still working. Wait or interrupt its current turn.")
+                raise NotIdle("This agent is still working. Wait or interrupt its current turn.")
             if job.one_shot:
                 raise ValueError("A one-shot agent cannot be resumed. Read its report instead.")
             if not job.conversation:

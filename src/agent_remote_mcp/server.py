@@ -192,8 +192,12 @@ sessions and overdue deliveries. Use list_decisions for context. Only read IDs a
 Check chief_mode. When active, use chief_log or ask_chief for coordination. Otherwise
 follow sessions directly. After a failure, verify receipts before taking over. The chief
 cannot approve, pay, delete, sign in, or act for the user. Advice is never authorization.
-For a side question use fork_session, even while the builder works. The answer stays
-with you. Never queue a side question or relay an idea unless the user explicitly asks.
+Use ask_session for questions, including questions about code. The server chooses a
+normal send for an idle agent or a private fork for a busy one. Keep fork decisions
+yourself unless the user asks to relay them. Never retry a failed question as a task.
+Use send_message for assignments, instructions, decisions and explicit slash commands.
+For fresh code inspection, ask an idle project agent or, when authorized, launch one
+with spawn_agent. A fork only knows saved history. You cannot browse files directly.
 During an active conversation, check wait_for_events with the briefing's event_cursor,
 then reuse the returned cursor. If concurrent tools are supported, keep a wait open while
 listening. Otherwise poll with timeout_seconds=0 at natural pauses. Briefly mention new
@@ -240,7 +244,7 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
 
     @server.tool(annotations=READ)
     def list_projects() -> dict[str, Any]:
-        """List project names available for source reads and new agents."""
+        """List allowed project names for session selection and agent launches."""
         return {
             "projects": [
                 {"name": name, "git": (path / ".git").exists()} for name, path in roots.items()
@@ -293,7 +297,8 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         message_id: MessageID | None = None,
     ) -> Details:
         """Read recent replies by exact ID or launch_id. The screen defaults to null.
-        Request include_screen=true for a verified cmux or Herdr screen when has_screen is true. Pass message_id only when returned by send_message.
+        Request include_screen=true for a verified cmux or Herdr screen when has_screen is true.
+        Pass message_id only from a send_message or ask_session receipt.
         Check recovery for attempted screen reads, blockers and safe next steps. A missing
         screen alone does not imply an idle session. Terminal output can include private text."""
         try:
@@ -332,7 +337,7 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         timeout_seconds: Annotated[int, Field(ge=1, le=50)] = 30,
     ) -> WaitResult:
         """Wait for a new reply or state change by exact session ID or launch_id.
-        A matching direct reply to a send_message ID returns immediately, even if already
+        A matching direct reply to a message ID returns immediately, even if already
         received. Without a cmux inbox, polls the authorized session for new replies or state
         changes. Only direct_replies confirm a reply to that message. Returns read_session
         details, previous_state, changed fields and timed_out.
@@ -382,43 +387,6 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
             changed=changed,
             timed_out=not changed and not (current.one_shot and current.state != "working"),
         )
-
-    @server.tool(annotations=READ)
-    async def list_files(
-        project: str,
-        contains: str = "",
-        offset: Annotated[int, Field(ge=0)] = 0,
-    ) -> dict[str, Any]:
-        """Find tracked source paths by case-insensitive substring. Returns 100 at a time."""
-        names = await asyncio.to_thread(projects.files, projects.get_project(roots, project))
-        matching = [path for path in names if contains.casefold() in path.casefold()]
-        return {"count": len(matching), "files": matching[offset : offset + 100]}
-
-    @server.tool(annotations=READ)
-    async def read_file(
-        project: str,
-        path: str,
-        start_line: Annotated[int, Field(ge=1)] = 1,
-        lines: Annotated[int, Field(ge=1, le=300)] = 100,
-    ) -> dict[str, Any]:
-        """Read a tracked UTF-8 file at its current working copy, starting from line 1 or later."""
-        root = projects.get_project(roots, project)
-        return await asyncio.to_thread(projects.excerpt, root, path, start_line, lines)
-
-    @server.tool(annotations=READ)
-    async def search_code(
-        project: str,
-        text: Annotated[str, Field(min_length=1, max_length=200)],
-        limit: Annotated[int, Field(ge=1, le=50)] = 15,
-    ) -> dict[str, Any]:
-        """Find a literal case-insensitive string in tracked code. Returns paths and line numbers."""
-        root = projects.get_project(roots, project)
-        return await asyncio.to_thread(projects.search, root, text, limit)
-
-    @server.tool(annotations=READ)
-    async def git_status(project: str) -> dict[str, Any]:
-        """Show the branch and changed paths in Git short format."""
-        return await asyncio.to_thread(projects.changes, projects.get_project(roots, project))
 
     if inbox is None:
         return server
@@ -578,17 +546,24 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         No agent receives instructions. When unavailable, check sessions and receipts directly."""
         return await asyncio.to_thread(coordinator.ask, question, project)
 
-    @server.tool(annotations=advisory)
-    async def fork_session(
+    @server.tool(annotations=control)
+    async def ask_session(
         session_id: str,
         question: Annotated[str, Field(min_length=1, max_length=4000)],
         timeout_seconds: Annotated[int, Field(ge=1, le=45)] = 35,
     ) -> dict[str, Any]:
-        """Ask a private side question on a disposable Claude Code or Codex history fork.
-        Returns one answer synchronously. A working builder's latest output may be missing.
-        Can incur model usage. Nothing is queued or sent back. Keep decisions yourself.
-        Only relay a decision separately on explicit request, never as a fallback on failure."""
-        return await asyncio.to_thread(side.ask, backend, session_id, question, timeout_seconds)
+        """Ask an agent for information or code analysis. First double-check the target.
+        Idle agents receive the question normally. Use wait_for_session with the receipt.
+        Busy or blocked Claude Code and Codex sessions answer on a disposable fork of saved
+        history. The latest turn may be incomplete. A fork never sees new file changes.
+        Keep its answer private unless asked to relay it. Never resend on failure.
+        Use send_message for tasks, decisions and commands. May incur model usage."""
+        validate_prompt(question)
+        result = await asyncio.to_thread(attention.question, session_id, question)
+        if result is not None:
+            return {"route": "session", **receipt(result).model_dump(exclude_none=True)}
+        answer = await asyncio.to_thread(side.ask, backend, session_id, question, timeout_seconds)
+        return {"route": "fork", **answer}
 
     @server.tool(annotations=READ)
     async def wait_for_events(
@@ -723,7 +698,8 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         session_id: str,
         text: Annotated[str, Field(min_length=1, max_length=8000)],
     ) -> Receipt:
-        """Delegate to one live agent by exact session ID. Can cause code changes.
+        """Send tasks, decisions or commands by exact session ID, even if work must queue.
+        Use ask_session for questions. Delegated work can cause code changes.
         Before sending, double-check the target and message against the user's request.
         Queued means not delivered yet. Report delivery_note and check the original message ID.
         Check recovery for cmux or Herdr checks, then read_session with include_screen=true

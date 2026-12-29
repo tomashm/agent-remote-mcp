@@ -101,9 +101,9 @@ async def login(request: Request, provider: Provider) -> Response:
         return error()
     control = provider.access is Access.CONTROL
     rights = (
-        "Read code and sessions, send messages, interrupt work and start agents"
+        "Read sessions, ask questions, assign tasks, interrupt work and start agents"
         if control
-        else "Read code and session output"
+        else "List projects and sessions and read session output"
     )
     key_name = "control" if control else "read-only"
     return HTMLResponse(f"""<!doctype html>

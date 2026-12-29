@@ -13,6 +13,7 @@ from .backend import (
     Agent,
     DeliveryUnconfirmed,
     Live,
+    NotIdle,
     Startup,
     State,
     choice_visible,
@@ -288,8 +289,12 @@ class Sessions:
         if self.direct.owns(session_id):
             return self.direct.send(session_id, text)
         session, root = self.resolve(session_id)
-        if idle_in and (root != idle_in or describe(session, root)["state"] != "idle"):
-            raise ValueError("The selected agent must be idle in the same project.")
+        if idle_in:
+            if root != idle_in:
+                raise ValueError("The selected agent must be in the same project.")
+            status = describe(session, root)
+            if session.state != "idle" or status["state"] != "idle" or not status["can_send"]:
+                raise NotIdle("The selected agent must be idle in the same project.")
         if session.state == "unknown" and session.terminal:
             status = describe(session, root)
             if status["state"] == "needs_input":
@@ -312,7 +317,11 @@ class Sessions:
                     ) from exc
             elif session.terminal and session.terminal.adapter == "cmux":
                 with self._command_lock:
-                    result = cmux.message(session, text)
+                    result = (
+                        cmux.message(session, text, idle_only=True)
+                        if idle_in
+                        else cmux.message(session, text)
+                    )
             else:
                 result = herdr.message(session, text)
         except DeliveryUnconfirmed as exc:

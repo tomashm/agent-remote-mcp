@@ -22,6 +22,7 @@ from .backend import (
     Agent,
     DeliveryUnconfirmed,
     Live,
+    NotIdle,
     Startup,
     State,
     Terminal,
@@ -921,7 +922,7 @@ def confirm(session: Live, message_id: str) -> dict:
     }
 
 
-def message(session: Live, text: str) -> dict:
+def message(session: Live, text: str, *, idle_only: bool = False) -> dict:
     if not text.strip() or "\0" in text:
         raise ValueError("A nonempty text message is required.")
     surface = target(session)
@@ -931,7 +932,13 @@ def message(session: Live, text: str) -> dict:
         current = next((r for r in discover() if target(r) == surface), None)
         if current is None or current.id != session.id or current.pid != session.pid:
             raise ValueError("Not delivered. The live terminal changed. Refresh list_sessions.")
+        if idle_only and current.state != "idle":
+            raise NotIdle("The agent is no longer idle.")
     info = input_state(session)
+    if idle_only and (
+        info.get("blocks_typing") or waiting(session, info) or not prompt_empty(session, info)
+    ):
+        raise NotIdle("Cannot verify an empty idle prompt.")
     if not confirmed_agent(session, info) or waiting(session, info):
         raise ValueError(
             "Not delivered. cmux cannot confirm an agent ready for a message. "

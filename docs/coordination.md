@@ -1,10 +1,22 @@
-# Side questions
+# Questions for an agent
 
-Ask “While the builder is working, what would we lose by dropping CSV support?” The assistant can call `fork_session(session_id, question)` and get a single answer without typing in the terminal, sending a message or waiting for the builder to finish.
+Use `ask_session(session_id, question)` for information and `send_message(session_id, text)` for instructions. The tool you choose determines the intent. Punctuation and wording have no effect on routing.
 
-The server starts a disposable Claude Code or Codex process from the selected conversation's saved history. This works with native sessions, cmux and Herdr. An active turn may be only partly saved. The first turn of a managed job has to produce a conversation ID before a fork is possible. The CLI needs to support `--fork-session` or `codex exec fork`. Missing history, unsupported agents and timeouts return `unavailable`. The default timeout is 35 seconds, adjustable with `timeout_seconds` from 1 to 45.
+| Example | What happens |
+| --- | --- |
+| Ask an idle agent “Where is the export format defined?” | `route: session` returns a delivery receipt. Use `wait_for_session` with the session ID and any message ID. Check `read_session` for a reply that already arrived. |
+| Ask a busy builder “What would we lose by dropping CSV support?” | `route: fork` returns an answer from saved history or `unavailable`. Nothing goes into the builder's queue. |
+| Assign “Could you remove CSV support?” | `send_message` uses the normal task delivery path, including queues where supported. |
 
-Every result says `sent_to_builder: false`. The client keeps the decision. Only send it to the builder when explicitly asked. A failed fork never queues the question.
+For questions that require current code, ask an idle agent in the project to inspect it. If authorized, use `spawn_agent` for a separate review. A fork can only use what the conversation already contains.
+
+## Busy and blocked sessions
+
+When the session is working, blocked or unable to accept a question, the server tries a fork. An unconfirmed send stays on the original delivery path. Never submit a second copy to get a faster answer.
+
+The server starts a disposable Claude Code or Codex process from the selected conversation's saved history. This works with native sessions, cmux and Herdr. An active turn may be only partly saved. The first turn of a managed job has to produce a conversation ID before a fork is possible. The CLI needs to support `--fork-session` or `codex exec fork`. Missing history, unsupported agents and timeouts return `unavailable`. The default fork timeout is 35 seconds, adjustable with `timeout_seconds` from 1 to 45.
+
+Every fork result says `sent_to_builder: false`. The client keeps the decision. Only send it to the builder when explicitly asked. A failed fork never queues the question.
 
 Forks use restricted CLI arguments independent of normal spawn settings. The chosen CLI can send conversation history and the question to its model provider. The server requests an ephemeral session and keeps no transcript of its own. Provider and client retention policies still apply. A matching prompt prefix may save input tokens. Tool and model differences can prevent reuse. When available, `cached_input_tokens` reports the CLI's count for the request.
 

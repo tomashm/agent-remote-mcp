@@ -6,12 +6,13 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from agent_remote_mcp import monitor, side, transcripts
+from agent_remote_mcp import cmux, herdr, monitor, side, transcripts
 from agent_remote_mcp.attention import Attention
 from agent_remote_mcp.backend import Live, Terminal
 from agent_remote_mcp.chief import Cache, Chief, Settings
@@ -109,18 +110,149 @@ print(json.dumps(dict(type='turn.completed',usage=dict(cached_input_tokens=500))
 """,
                     )
                 response = await server.call_tool(
-                    "fork_session", {"question": "question here", "session_id": session.id}
+                    "ask_session", {"question": "question here", "session_id": session.id}
                 )
                 assert isinstance(response, tuple)
                 result = response[1]
                 assert isinstance(result, dict)
                 self.assertEqual(result.get("answer"), "Use green", result)
+                self.assertEqual(result["route"], "fork")
                 self.assertFalse(result["sent_to_builder"])
                 self.assertEqual(result["cached_input_tokens"], 500)
                 self.assertIn("Nothing was sent", result["notice"])
                 self.assertEqual(result["source_state"], "working")
         self.send.assert_not_called()
         self.assertFalse(self.hub.direct.jobs)
+
+    async def test_idle_question_uses_regular_delivery_once_even_if_unconfirmed(self):
+        server = build_server(self.hub)
+        self.send.side_effect = Sessions.send.__get__(self.hub)
+        for adapter, transport in (("cmux", cmux), ("herdr", herdr)):
+            agent = replace(self.create("codex", adapter, self.root), state="idle")
+            self.live[agent.id] = (agent, self.root)
+            with (
+                patch.object(cmux, "capabilities"),
+                patch.object(herdr, "waiting", return_value=False),
+                patch.object(
+                    transport,
+                    "message",
+                    return_value={
+                        "delivery": "queued",
+                        "session_id": agent.id,
+                        "message_id": "12345678",
+                    },
+                ) as message,
+                patch(
+                    "agent_remote_mcp.sessions.recovery.inspect",
+                    return_value=(
+                        {"attempts": [], "observed_state": "idle", "next_step": "Check receipt"},
+                        None,
+                    ),
+                ),
+                patch.object(side, "query") as fork,
+            ):
+                response = await server.call_tool(
+                    "ask_session", {"session_id": agent.id, "question": "/rename as an example"}
+                )
+                assert isinstance(response, tuple) and isinstance(response[1], dict)
+                result = response[1]
+                self.assertEqual(result["route"], "session")
+                self.assertEqual(result["delivery"], "queued")
+                self.assertEqual(result["message_id"], "12345678")
+                self.assertNotIn("_root", result)
+                message.assert_called_once()
+                self.assertFalse(message.call_args.args[1].startswith("/"))
+                fork.assert_not_called()
+
+    async def test_busy_transition_forks_before_delivery_and_tasks_remain_tasks(self):
+        server = build_server(self.hub)
+        agent = self.create("claude", "cmux", self.root)
+        self.send.side_effect = Sessions.send.__get__(self.hub)
+        with (
+            patch.object(
+                self.hub,
+                "resolve",
+                side_effect=[
+                    (replace(agent, state="idle"), self.root),
+                    (agent, self.root),
+                    (agent, self.root),
+                ],
+            ),
+            patch.object(cmux, "capabilities"),
+            patch.object(cmux, "message") as message,
+            patch.object(side, "query", return_value=("Read only", {})) as fork,
+        ):
+            response = await server.call_tool(
+                "ask_session", {"session_id": agent.id, "question": "Explain this"}
+            )
+            assert isinstance(response, tuple) and isinstance(response[1], dict)
+            self.assertEqual(response[1]["route"], "fork")
+            message.assert_not_called()
+            fork.assert_called_once()
+        with (
+            patch.object(
+                cmux, "message", return_value={"session_id": agent.id, "delivery": "delivered"}
+            ) as message,
+            patch.object(side, "query") as fork,
+        ):
+            text = "Could you add a test?"
+            await server.call_tool("send_message", {"session_id": agent.id, "text": text})
+            message.assert_called_once_with(agent, text)
+            fork.assert_not_called()
+
+    async def test_blocked_or_unsupported_question_never_queues(self):
+        server = build_server(self.hub)
+        agent = self.create("claude", "cmux", self.root)
+        self.live[agent.id] = (replace(agent, state="idle"), self.root)
+        self.inbox.request(agent.id, "Wait?", ["Wait"], None, True, None)
+        with patch.object(side, "query", return_value=("Summary", {})):
+            result = await server.call_tool(
+                "ask_session", {"session_id": agent.id, "question": "Explain"}
+            )
+            assert isinstance(result, tuple) and isinstance(result[1], dict)
+            self.assertEqual(result[1]["route"], "fork")
+        other = replace(agent, agent="agy")
+        self.live[other.id] = (other, self.root)
+        result = await server.call_tool(
+            "ask_session", {"session_id": other.id, "question": "Explain"}
+        )
+        assert isinstance(result, tuple) and isinstance(result[1], dict)
+        self.assertEqual(result[1]["status"], "unavailable")
+        self.send.assert_not_called()
+
+    async def test_local_draft_routes_to_history_without_terminal_input(self):
+        server = build_server(self.hub)
+        self.send.side_effect = Sessions.send.__get__(self.hub)
+        for adapter in ("cmux", "herdr"):
+            agent = replace(self.create("codex", adapter, self.root), state="idle")
+            self.live[agent.id] = (agent, self.root)
+            with (
+                patch.object(cmux, "capabilities"),
+                patch.object(cmux, "input_state", return_value={"blocks_typing": True}),
+                patch.object(cmux, "external_inbox") as queued,
+                patch.object(herdr, "waiting", return_value=False),
+                patch.object(herdr, "prompt_view", return_value="› draft"),
+                patch.object(herdr, "submit") as submitted,
+                patch.object(side, "query", return_value=("Summary", {})),
+            ):
+                response = await server.call_tool(
+                    "ask_session", {"session_id": agent.id, "question": "Explain"}
+                )
+                assert isinstance(response, tuple) and isinstance(response[1], dict)
+                self.assertEqual(response[1]["route"], "fork")
+                queued.assert_not_called()
+                submitted.assert_not_called()
+
+    async def test_no_code_or_manual_routing_tools(self):
+        for read_only in (False, True):
+            server = build_server(self.hub, read_only=read_only)
+            names = {t.name for t in await server.list_tools()}
+            self.assertTrue(
+                names.isdisjoint(
+                    {"list_files", "read_file", "search_code", "git_status", "fork_session"}
+                )
+            )
+            self.assertEqual("ask_session" in names, not read_only)
 
     def test_fail_closed_on_cross_project_or_unavailable_source(self):
         with patch.object(side, "query") as query:
@@ -145,7 +277,7 @@ print(json.dumps(dict(type='turn.completed',usage=dict(cached_input_tokens=500))
         self.send.assert_not_called()
 
     async def test_fixed_controls_and_off_mode(self):
-        tools = {"chief_log", "ask_chief", "fork_session"}
+        tools = {"chief_log", "ask_chief", "ask_session"}
         server = build_server(self.hub)
         self.assertTrue(tools.issubset({t.name for t in await server.list_tools()}))
         readonly = build_server(self.hub, read_only=True)

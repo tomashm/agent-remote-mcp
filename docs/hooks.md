@@ -24,6 +24,18 @@ Supported dialogs display the complete English command or file edit and explicit
 
 The control credential identifies a client. The separate notification checks possession of the private channel. This cannot defend against an agent that controls the same operating system account or can read private notifications. Never share notification codes with agents. Keep existing deny rules in place.
 
+### Review a declined command on a phone
+
+This separate macOS policy is off by default. First configure [manual refusal](#decline-a-codex-request) and permission events. Add `codex_handoff_when_locked = true` beside `codex_decline = true` in private `attention.toml`, then restart the HTTP control server. Use a trusted project and Claude Code with [Remote Control](https://code.claude.com/docs/en/remote-control) available on the same account as the Claude app. Enable mobile notifications for decisions.
+
+Once the Mac has been locked for a minute and the request has been waiting at least a minute, the local server can decline without a code. It rechecks the lock, session, permission event, dialog and transcript. After a matching cancellation it tells Codex to wait. A manual confirmation already in progress takes priority. A manual refusal alone never starts a review.
+
+For an exact single-line shell command the same adapter opens a fresh Claude session called `Review` followed by eight characters. Review the command there yourself. The session uses the same directory, manual permissions, Bash only and an explicit ask rule. It ignores general spawn flags. Existing hooks and deny rules still apply. A session hook checks the command and directory and asks once. The server cannot approve. An unavailable adapter, unverified cancellation or uncertain launch never triggers an automatic retry.
+
+The command goes to Claude and can appear in its history. Keep secrets out of commands. The server skips likely credentials, other directories, file edits and commands it cannot recover exactly from original arguments. It uses a private temporary file for the initial handoff. The server's receipts, process arguments and notifications omit the command.
+
+Check `recent_handoffs` in `what_needs_me` for the latest ten attempts within a day. `received` means the Claude hook accepted the command. `submitted` means the exact tool call reached the hook. `review_requested` records a Claude permission event. None confirms phone delivery or execution. If the review is missing or a hook blocked it, check the computer. Remote Control can be unavailable even when Claude starts locally.
+
 ### Fewer interruptions
 
 Use stored test results or a local read-only status report for routine checks. Keep temporary output inside the workspace. For repeated requests, identify the operation and give it only the access it needs. An approved test runner can execute changing project code. Keep deployment, credential access and changes outside the workspace under personal review.

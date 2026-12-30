@@ -1,5 +1,7 @@
 import json
 import os
+import plistlib
+import shlex
 import tempfile
 import time
 import unittest
@@ -10,11 +12,11 @@ from uuid import uuid4
 
 import httpx
 
-from agent_remote_mcp import cmux, herdr
+from agent_remote_mcp import cmux, handoff, herdr
 from agent_remote_mcp.attention import Attention
 from agent_remote_mcp.backend import Live, NotIdle, Terminal
 from agent_remote_mcp.decisions import Decisions, database
-from agent_remote_mcp.decline import FOLLOW_UP, Declines
+from agent_remote_mcp.decline import FOLLOW_UP, WAIT, Declines
 from agent_remote_mcp.http import Access, authenticated, load_key
 from agent_remote_mcp.notifications import Command, Config, Notifications
 from agent_remote_mcp.server import build_server
@@ -332,9 +334,238 @@ class Refusals(unittest.IsolatedAsyncioTestCase):
             self.tool.handle("owner", self.sid, self.mid, None)
         self.notify.assert_not_called()
 
+    def enable_handoff(self, age=90):
+        self.inbox.history.codex_handoff_when_locked = True
+        with database() as db:
+            db.execute(
+                "INSERT INTO permissions(root,session,created,action) VALUES(?,?,?,'run a shell command')",
+                (str(self.root), self.sid, round(time.time() - age, 3)),
+            )
+        self.mid = self.tool.snapshot(self.sid).id
+        return self.enterContext(patch.object(handoff, "locked_since", return_value=5))
+
+    def review(self, root, agent, task, flags, *unused):
+        self.assertEqual((root, agent, task), (self.root, "claude", handoff.TASK))
+        self.assertNotIn("echo sample", str(flags))
+        self.assertNotIn("--dangerously-skip-permissions", flags)
+        self.assertEqual(flags[flags.index("--permission-mode") + 1], "manual")
+        self.assertIn("--remote-control", flags)
+        self.assertEqual(flags[flags.index("--tools") + 1], "Bash")
+        settings = json.loads(flags[-1])
+        self.assertEqual(settings["permissions"], {"ask": ["Bash"]})
+        self.assertEqual(len(self.keys), 1)
+        self.assertIn("turn_aborted", self.path.read_text())
+        self.send.assert_called_once_with(self.sid, WAIT, idle_in=self.root)
+        uid, digest, file = shlex.split(
+            settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        )[-3:]
+        path = Path(file)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        base = {"session_id": uid, "cwd": str(root), "permission_mode": "default"}
+
+        def hook(**args):
+            return handoff.review_hook({**base, **args}, uid, digest, path)["hookSpecificOutput"]
+
+        context = hook(hook_event_name="UserPromptSubmit", prompt=task)
+        self.assertIn('"echo sample"', context["additionalContext"])
+        self.assertFalse(path.exists())
+        exact = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo sample"},
+        }
+        for override in (
+            {"session_id": str(uuid4())},
+            {"cwd": str(root.parent)},
+            {"permission_mode": "auto"},
+            {"tool_name": "Write"},
+            {"tool_input": {"command": "echo changed"}},
+            {"tool_input": {"command": "echo sample", "run_in_background": True}},
+            {"tool_input": {"command": "echo sample", "dangerouslyDisableSandbox": True}},
+        ):
+            with self.assertRaises(ValueError):
+                hook(**{**exact, **override})
+        self.assertEqual(hook(**exact)["permissionDecision"], "ask")
+        self.assertEqual(self.tool.recent()[0]["state"], "submitted")
+        result = handoff.review_hook(
+            {**base, **exact, "hook_event_name": "PermissionRequest"}, uid, digest, path
+        )
+        self.assertEqual(result, {})
+        with self.assertRaises(ValueError):
+            hook(**exact)
+
+    def test_locked_handoff_once_after_cancel(self):
+        self.enable_handoff()
+        self.hub.direct.spawn_args = {"claude": ("--dangerously-skip-permissions",)}
+        with patch.object(cmux, "spawn", side_effect=self.review) as launch:
+            self.tool.check_locked()
+            self.tool.check_locked()
+            launch.assert_called_once()
+        (receipt,) = self.tool.recent()
+        self.assertEqual(receipt["state"], "review_requested")
+        self.assertEqual(receipt["session_id"], self.sid)
+        target = receipt["review_session_id"]
+        self.assertTrue(target.startswith("claude/"))
+        self.assertNotIn("echo sample", str(self.notify.call_args))
+        self.assertNotIn(
+            b"echo sample",
+            (Path.home() / ".config/agent-remote-mcp/decisions.sqlite3").read_bytes(),
+        )
+        with database() as db:
+            db.execute(
+                "INSERT INTO permissions(root,session,created,action) VALUES(?,?,?,'test')",
+                (str(self.root), target, time.time()),
+            )
+        self.assertIn("Remote Control", self.inbox.feed.current()["example", target]["next"])
+        self.hub.roots.clear()
+        self.assertEqual(self.tool.recent(), [])
+
+    def test_locked_handoff_herdr(self):
+        self.session = replace(self.session, terminal=Terminal("herdr", "pane", "window", True))
+
+        def terminal(*args):
+            if args[1] == "get":
+                return {
+                    "agent": {
+                        "pane_id": "pane",
+                        "terminal_id": "example",
+                        "agent_status": "blocked",
+                        "agent_session_id": self.uid,
+                        "agent": "codex",
+                    }
+                }
+            return self.terminal(*args)
+
+        with (
+            patch.object(herdr, "command", side_effect=terminal),
+            patch.object(herdr, "screen", return_value=SCREEN),
+            patch.object(herdr, "spawn", side_effect=self.review) as launch,
+        ):
+            self.enable_handoff()
+            self.tool.check_locked()
+            self.assertEqual(self.keys, [("agent", "send-keys", "pane", "esc")])
+            launch.assert_called_once()
+
+    def test_requires_lock_and_grace_and_stable_owner(self):
+        locked = self.enable_handoff(age=2)
+        self.tool.check_locked()
+        locked.assert_not_called()
+        with database() as db:
+            db.execute("UPDATE permissions SET created=created-120")
+        self.inbox.history.codex_handoff_when_locked = False
+        self.tool.check_locked()
+        locked.assert_not_called()
+        self.inbox.history.codex_handoff_when_locked = True
+        locked.side_effect = [None, 5, None]
+        self.tool.check_locked()
+        self.tool.check_locked()
+        self.assertFalse(self.keys)
+        self.send.assert_not_called()
+
+    def test_manual_confirmation_has_priority(self):
+        self.enable_handoff()
+        self.begin()
+        self.tool.check_locked()
+        self.assertFalse(self.keys)
+        self.assertEqual(self.finish()["status"], "declined")
+        self.assertEqual(self.tool.recent(), [])
+
+    def test_uncertain_escape_no_launch_or_repeat_on_restart(self):
+        self.enable_handoff()
+        self.confirm = False
+        with patch.object(cmux, "spawn") as launch:
+            self.tool.check_locked()
+            Declines(self.attention, self.notice).check_locked()
+            launch.assert_not_called()
+        self.assertEqual(len(self.keys), 1)
+        self.assertEqual(self.tool.recent()[0]["state"], "unconfirmed")
+
+    def test_no_private_command_or_unverifiable_transfer(self):
+        self.enable_handoff()
+        with (
+            patch.object(handoff, "exact_command", return_value=None),
+            patch.object(cmux, "spawn") as launch,
+        ):
+            self.tool.check_locked()
+            launch.assert_not_called()
+        self.assertEqual(self.tool.recent()[0]["state"], "not_forwarded")
+        self.notify.assert_called_once()
+
+    def test_startup_failure_has_no_fallback(self):
+        self.enable_handoff()
+        with patch.object(cmux, "spawn", side_effect=ValueError("uncertain")) as launch:
+            self.tool.check_locked()
+            self.tool.check_locked()
+            launch.assert_called_once()
+        self.assertEqual(self.tool.recent()[0]["state"], "launch_unconfirmed")
+        self.notify.assert_called_once()
+
+    def test_require_current_console_and_owner(self):
+        user = {
+            "kCGSSessionOnConsoleKey": True,
+            "CGSSessionScreenLockedTime": int(time.time()) - 100,
+            "kCGSSessionUserIDKey": os.getuid(),
+            "CGSSessionScreenIsLocked": True,
+        }
+        with (
+            patch.object(handoff.sys, "platform", "darwin"),
+            patch.object(handoff.subprocess, "check_output") as read,
+        ):
+            for change in (
+                {},
+                {"kCGSSessionUserIDKey": os.getuid() + 1},
+                {"kCGSSessionOnConsoleKey": False},
+                {"CGSSessionScreenLockedTime": int(time.time())},
+                {"CGSSessionScreenIsLocked": False},
+            ):
+                read.return_value = plistlib.dumps(
+                    {"IOConsoleLocked": True, "IOConsoleUsers": [{**user, **change}]}
+                )
+                self.assertEqual(
+                    handoff.locked_since(), None if change else user["CGSSessionScreenLockedTime"]
+                )
+            read.side_effect = OSError
+            self.assertIsNone(handoff.locked_since())
+
+    def test_only_exact_command_literals(self):
+        def command(code):
+            return handoff.exact_command(
+                {"type": "custom_tool_call", "input": code},
+                "\n".join(line.strip() for line in SCREEN.splitlines() if line.strip()),
+                self.root,
+            )
+
+        call = 'text(await tools.exec_command({cmd:"echo sample",yield_time_ms:500}))'
+        self.assertEqual(command(call), "echo sample")
+        for other in (
+            call + call,
+            call.replace("sample", "another"),
+            call.replace("500", "getValue()"),
+            call.replace("yield_time_ms:500", 'cmd:"echo sample"'),
+            "await someWrapper()",
+        ):
+            self.assertIsNone(command(other))
+        for args in (
+            {"cmd": "echo token=example"},
+            {"cmd": "echo one\necho two"},
+            {"cmd": "echo sample", "workdir": str(self.root.parent)},
+            {"cmd": "echo \u202eexample"},
+        ):
+            self.assertIsNone(
+                handoff.exact_command(
+                    {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "arguments": json.dumps(args),
+                    },
+                    SCREEN,
+                    self.root,
+                )
+            )
+
     async def test_control_http_only(self):
         config = Path.home() / ".config/agent-remote-mcp/attention.toml"
-        config.write_text("codex_decline = true\n")
+        config.write_text("codex_decline = true\ncodex_handoff_when_locked = true\n")
         config.chmod(0o600)
         for read_only, control in ((False, False), (True, True)):
             server = build_server(
@@ -368,7 +599,9 @@ class Refusals(unittest.IsolatedAsyncioTestCase):
             args = {"session_id": self.sid, "permission_id": self.mid}
             self.assertEqual((await call("decline_permission", **args)).status_code, 401)
             client.headers["authorization"] = "Bearer " + load_key(Access.CONTROL)
-            items = (await call("what_needs_me")).json()["result"]["structuredContent"]["items"]
+            briefing = (await call("what_needs_me")).json()["result"]["structuredContent"]
+            self.assertEqual(briefing["recent_handoffs"], [])
+            items = briefing["items"]
             self.assertTrue(any(item.get("permission_id") == self.mid for item in items))
             response = (await call("decline_permission", **args)).json()["result"]
             self.assertEqual(

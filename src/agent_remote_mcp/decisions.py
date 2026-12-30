@@ -32,6 +32,7 @@ class RemoteControl(BaseModel, extra="forbid"):
 
 class History(BaseModel, extra="forbid"):
     codex_decline: StrictBool = False
+    codex_handoff_when_locked: StrictBool = False
     cmux_events: StrictBool = True
     remote_control: dict[
         Annotated[str, Field(pattern=r"^claude/[a-f0-9-]{36}$")], RemoteControl
@@ -88,6 +89,10 @@ def database() -> Generator[sqlite3.Connection]:
             checked REAL, report TEXT, alert TEXT NOT NULL DEFAULT 'pending')""")
         db.execute("""CREATE TABLE IF NOT EXISTS declines(
             id TEXT PRIMARY KEY, created REAL NOT NULL, state TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS handoffs(
+            source TEXT NOT NULL, requested REAL NOT NULL, root TEXT NOT NULL,
+            target TEXT UNIQUE NOT NULL, state TEXT NOT NULL, created REAL NOT NULL,
+            PRIMARY KEY(source,requested))""")
         yield db
 
 

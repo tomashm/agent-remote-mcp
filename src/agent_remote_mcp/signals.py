@@ -191,6 +191,17 @@ class Feed:
                             needs_local_presence=False,
                             next="Open this exact session in Claude Remote Control yourself or review on the computer. Never relay approval.",
                         )
+                    elif (
+                        self.inbox.history.codex_handoff_when_locked
+                        and db.execute(
+                            "SELECT 1 FROM handoffs WHERE target=? AND root=? AND state='review_requested'",
+                            (row["session"], row["root"]),
+                        ).fetchone()
+                    ):
+                        result[project, row["session"]].update(
+                            review_name="Review " + row["session"][7:15],
+                            next="Check this review yourself in Claude Remote Control. If unavailable, check the computer. Never relay approval.",
+                        )
         return result
 
     def check(self) -> set[str]:
@@ -226,7 +237,7 @@ class Feed:
                 title = project[:48] + " · Permission needed"
                 text = item["question"] + (
                     " Review it in Claude Remote Control."
-                    if route
+                    if route or item.get("review_name")
                     else " Review it on the computer."
                 )
                 if (

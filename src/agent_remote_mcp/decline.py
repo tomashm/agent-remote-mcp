@@ -1,4 +1,4 @@
-"""Owner-confirmed rejection of a single live Codex permission prompt."""
+"""Verify and decline one live Codex permission prompt at a time."""
 
 import hashlib
 import json
@@ -10,11 +10,12 @@ import stat
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
-from . import cmux, herdr, transcripts
+from . import cmux, handoff, herdr, transcripts
 from .attention import Attention
 from .backend import DeliveryUnconfirmed, Live, NotIdle, same_uuid, timestamp, uuid
 from .decisions import database
@@ -23,6 +24,10 @@ from .notifications import Notifications
 FOLLOW_UP = (
     "The user declined the preceding permission request. Do not retry it or bypass the "
     "restriction. Continue by a permitted alternative, or wait for the user."
+)
+WAIT = (
+    "The locked-screen policy declined the preceding request. Wait for the user. "
+    "A separate Claude review may be pending. Do not retry or delegate this command."
 )
 STALE = "Cannot verify the same pending Codex permission. No key sent. Refresh what_needs_me."
 INVALID = "Confirmation unavailable, expired or incorrect. No key sent."
@@ -133,6 +138,7 @@ class Prompt:
     path: Path
     call_id: str
     event_time: float | None
+    command: str | None = field(default=None, repr=False)
 
 
 def same_session(a: Live, b: Live) -> bool:
@@ -229,7 +235,8 @@ def inspect_prompt(session: Live, root: Path, event_time: float | None) -> Promp
         body,
     ]
     uid = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()[:24]
-    return Prompt(uid, session, root, path, call_id, event_time)
+    command = handoff.exact_command(item["payload"], body, session.cwd)
+    return Prompt(uid, session, root, path, call_id, event_time, command)
 
 
 def cancelled(prompt: Prompt, current: Live) -> bool:
@@ -376,32 +383,130 @@ class Declines:
                         (uid, time.time() - TTL),
                     ).rowcount:
                         raise ValueError(INVALID)
-                try:
-                    if self.snapshot(sid).id != uid:
-                        raise ValueError(STALE)
-                except ERRORS:
-                    self.finish(uid, "changed")
-                    raise ValueError(STALE) from None
-                tab = prompt.session.terminal
-                assert tab
-                try:
-                    if tab.adapter == "cmux":
-                        cmux.run("cmux", "send-key", "--surface", tab.target, "escape")
-                    else:
-                        herdr.command("agent", "send-keys", tab.target, "esc")
-                except ERRORS:
-                    self.finish(uid, "unconfirmed")
-                    return {
-                        "status": "unconfirmed",
-                        "delivery": "not_sent",
-                        "next": "Check locally. Never retry automatically.",
-                    }
+                if not self.escape(prompt):
+                    return unconfirmed()
             return self.follow_up(prompt)
 
-    def deliver(self, prompt: Prompt) -> dict:
+    def escape(self, prompt: Prompt, locked: int | None = None) -> bool:
+        """Recheck the claimed prompt under the command lock. Send at most one key."""
+        try:
+            if self.snapshot(prompt.session.id).id != prompt.id or (
+                locked is not None and handoff.locked_since() != locked
+            ):
+                raise ValueError(STALE)
+        except ERRORS:
+            self.finish(prompt.id, "changed")
+            raise ValueError(STALE) from None
+        tab = prompt.session.terminal
+        assert tab
+        try:
+            if tab.adapter == "cmux":
+                cmux.run("cmux", "send-key", "--surface", tab.target, "escape")
+            else:
+                herdr.command("agent", "send-keys", tab.target, "esc")
+        except ERRORS:
+            self.finish(prompt.id, "unconfirmed")
+            return False
+        return True
+
+    def check_locked(self) -> None:
+        """Only the local control server's timer can initiate a handoff."""
+        if not self.inbox.history.codex_handoff_when_locked:
+            return
+        for (project, sid), item in self.inbox.feed.current().items():
+            if not sid.startswith("codex/") or not handoff.GRACE <= item["age_seconds"] < 86400:
+                continue
+            locked = handoff.locked_since()
+            if locked is None:
+                return
+            requested = datetime.fromisoformat(item["created_at"]).timestamp()
+            with database() as db:
+                if db.execute(
+                    "SELECT 1 FROM handoffs WHERE source=? AND requested=?", (sid, requested)
+                ).fetchone():
+                    continue
+            with self.lock, self.backend._command_lock:
+                try:
+                    prompt = self.snapshot(sid)
+                except ERRORS:
+                    continue
+                if prompt.root.name != project or prompt.event_time != requested:
+                    continue
+                target = "claude/" + str(uuid4())
+                now = time.time()
+                with database() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("DELETE FROM handoffs WHERE created<?", (now - 86400,))
+                    db.execute("DELETE FROM declines WHERE created<?", (now - 86400,))
+                    if db.execute("SELECT 1 FROM declines WHERE id=?", (prompt.id,)).fetchone():
+                        continue
+                    if not db.execute(
+                        "INSERT OR IGNORE INTO handoffs VALUES(?,?,?,?,'unconfirmed',?)",
+                        (sid, requested, str(prompt.root), target, now),
+                    ).rowcount:
+                        continue
+                    db.execute("INSERT INTO declines VALUES(?,?,'claimed')", (prompt.id, now))
+                try:
+                    sent = self.escape(prompt, locked)
+                except ERRORS:
+                    sent = False
+            if sent and self.follow_up(prompt, WAIT)["status"] == "declined":
+                self.transfer(prompt, target)
+            else:
+                self.notifications.notify_user(
+                    "Check the Codex terminal. No handoff attempted.", "Refusal unconfirmed"
+                )
+
+    def transfer(self, prompt: Prompt, target: str) -> None:
+        state = "not_forwarded"
+        if prompt.command:
+            with database() as db:
+                db.execute("UPDATE handoffs SET state='starting' WHERE target=?", (target,))
+            try:
+                handoff.launch(
+                    prompt.session, prompt.root, self.backend.roots, target, prompt.command
+                )
+            except ERRORS:
+                pass  # Only the new session's hook can confirm receipt.
+            state = "launch_unconfirmed"
+        with database() as db:
+            db.execute(
+                "UPDATE handoffs SET state=? WHERE target=? AND state IN ('starting','unconfirmed')",
+                (state, target),
+            )
+            state = db.execute("SELECT state FROM handoffs WHERE target=?", (target,)).fetchone()[0]
+            self.inbox.event(
+                db, str(prompt.root), prompt.session.id, "handoff", "Claude review: " + state
+            )
+        if state in ("received", "submitted", "review_requested"):
+            message = f"Open Review {target[7:15]} in Claude. Check the exact command there. If missing, check the computer."
+        else:
+            message = "Codex declined. Claude review unavailable or unconfirmed. Check locally before retrying."
+        self.notifications.notify_user(message, "Codex command review")
+
+    def recent(self) -> list[dict]:
+        with database() as db:
+            return [
+                {
+                    "session_id": r["source"],
+                    "project": Path(r["root"]).name,
+                    "review_session_id": r["target"]
+                    if r["state"] not in ("not_forwarded", "unconfirmed")
+                    else None,
+                    "state": r["state"],
+                    "created_at": timestamp(r["created"]),
+                }
+                for r in db.execute(
+                    "SELECT * FROM handoffs WHERE created>? ORDER BY created DESC",
+                    (time.time() - 86400,),
+                )
+                if self.inbox.allowed(r)
+            ][:10]
+
+    def deliver(self, prompt: Prompt, message: str) -> dict:
         sid = prompt.session.id
         try:
-            return self.attention.send(sid, FOLLOW_UP, idle_in=prompt.root)
+            return self.attention.send(sid, message, idle_in=prompt.root)
         except NotIdle:
             # A local draft can block submission. Queue in the original inbox only.
             tab = prompt.session.terminal
@@ -415,10 +520,10 @@ class Declines:
                 or (root.name, sid) in self.inbox.feed.current()
             ):
                 raise ValueError(STALE)
-            receipt = cmux.message(current, FOLLOW_UP)
+            receipt = cmux.message(current, message)
         return self.attention.track({**receipt, "_root": root, "_target": tab.target})
 
-    def follow_up(self, prompt: Prompt) -> dict:
+    def follow_up(self, prompt: Prompt, message: str = FOLLOW_UP) -> dict:
         sid = prompt.session.id
         for _ in range(12):
             time.sleep(0.25)
@@ -438,7 +543,7 @@ class Declines:
                     (time.time(), str(root), sid, prompt.event_time),
                 )
                 self.inbox.event(
-                    db, str(root), sid, "declined", "User declined the pending Codex command."
+                    db, str(root), sid, "declined", "Codex permission request declined."
                 )
             self.finish(prompt.id, "declined")
             result = {
@@ -447,7 +552,7 @@ class Declines:
                 "next": "Check the session before sending anything else.",
             }
             try:
-                receipt = self.deliver(prompt)
+                receipt = self.deliver(prompt, message)
                 result["delivery"] = receipt["delivery"]
                 if receipt.get("message_id"):
                     result["message_id"] = receipt["message_id"]
@@ -464,8 +569,12 @@ class Declines:
             )
             return result
         self.finish(prompt.id, "unconfirmed")
-        return {
-            "status": "unconfirmed",
-            "delivery": "not_sent",
-            "next": "Check locally. Never retry automatically.",
-        }
+        return unconfirmed()
+
+
+def unconfirmed() -> dict:
+    return {
+        "status": "unconfirmed",
+        "delivery": "not_sent",
+        "next": "Check locally. Never retry automatically.",
+    }

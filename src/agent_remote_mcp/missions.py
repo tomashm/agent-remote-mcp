@@ -9,6 +9,7 @@ import stat
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -115,6 +116,7 @@ class Missions:
     def __init__(self, backend: Sessions):
         self.backend = backend
         self.inbox: Decisions | None = None
+        self.handoff_check: Callable[[], None] | None = None
         self.policy = private_config("missions", Policy) or Policy()
         self.cmux_events = (private_config("attention", History) or History()).cmux_events
         self.lock = threading.Lock()
@@ -623,6 +625,8 @@ class Missions:
         return {"missions": list(reversed(missions.values())), "warnings": warnings}
 
     def run(self) -> None:
+        if self.handoff_check:
+            threading.Thread(target=self.watch_permissions, daemon=True, name="reviews").start()
         while not self.stopped.wait(4):
             try:
                 self.refresh()
@@ -632,6 +636,23 @@ class Missions:
                     "Mission check failed. Will retry without relaunching.",
                     file=sys.stderr,
                     flush=True,
+                )
+
+    def watch_permissions(self) -> None:
+        while self.handoff_check and not self.stopped.wait(4):
+            try:
+                self.handoff_check()
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+                IndexError,
+                sqlite3.Error,
+            ):
+                print(
+                    "Permission check failed. Check review receipts.", file=sys.stderr, flush=True
                 )
 
     def close(self) -> None:

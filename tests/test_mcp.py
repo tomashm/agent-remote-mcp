@@ -547,7 +547,7 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(annotations.readOnlyHint, False)
             self.assertEqual(
                 set(tools["spawn_agent"].inputSchema["properties"]),
-                {"project", "agent", "task", "one_shot", "mission_id", "request_id"},
+                {"project", "agent", "task", "one_shot", "mission_id", "request_id", "deadline"},
             )
             config.write_text("[claude]\nskip_permissions = false")
             for agent in expected:

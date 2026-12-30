@@ -82,6 +82,9 @@ def database() -> Generator[sqlite3.Connection]:
         db.execute("""CREATE TABLE IF NOT EXISTS participants(
             start TEXT NOT NULL, session TEXT NOT NULL, seen REAL NOT NULL,
             state TEXT NOT NULL, worktree INTEGER, PRIMARY KEY(start,session))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS deadlines(
+            mission TEXT PRIMARY KEY, due REAL NOT NULL, claimed REAL, attempts TEXT,
+            checked REAL, report TEXT, alert TEXT NOT NULL DEFAULT 'pending')""")
         yield db
 
 

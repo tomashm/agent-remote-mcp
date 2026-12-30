@@ -10,6 +10,16 @@ The server records terminal identities and checks late registrations against the
 
 Receipts persist in the private decision database. In `~/.config/agent-remote-mcp/missions.toml` (mode `600`), set `registration_seconds` (default 90) and `retention_days` (default 7). Retention also limits retry protection. Restart after changes.
 
+## Deadlines
+
+Only set a deadline when the user asks for one. Pass an absolute time such as `2030-06-01T18:00:00+02:00` in `spawn_agent.deadline` when starting a new mission. The time must be in the future and within the retention period. New helpers started with that mission ID inherit the deadline. You cannot add or change a deadline later. Existing sessions are unaffected.
+
+The control server checks every four seconds. At the deadline it records its claim before requesting one soft interrupt per verified launch. Direct jobs can receive SIGINT on their original child process. Interactive sessions require the original terminal, a working agent and an empty prompt. cmux also requires the original foreground PID. Herdr requires the unique name and conversation ID. Shared or uncertain targets are skipped. The server never force-kills or relaunches agents at a deadline.
+
+In `missions.toml`, set `interrupt_grace_seconds` to control how late the server can act after wake or restart (default 60, maximum 600). Set it to zero for reporting only. Keep the control server running. A restart preserves the deadline and claim but cannot restore handles to native child processes.
+
+Use `list_missions` to compare the interruption attempts and follow-up observation with current activity. A request does not prove that work stopped. Check `what_needs_me` for remaining or uncertain work. With `notify_on_failure` or `notify_on_attention` enabled, unresolved work triggers a single summary through the configured notifiers. The receipt records the alert outcome. A crash during dispatch can leave the outcome unknown. The server never repeats an uncertain interrupt or notification.
+
 ## Agent flags
 
 By default the server adds no extra arguments. To set per-agent flags, create `~/.config/agent-remote-mcp/spawn.toml` with permissions `600`. Restart `serve` or `stdio` after editing it. Read-only servers ignore this file.

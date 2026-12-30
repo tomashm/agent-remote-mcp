@@ -8,9 +8,25 @@ Merge the relevant entries into your existing configuration. Use the absolute pa
 
 Control servers using cmux read permission events from the local cmux journal. Set `cmux_events = false` in the private `attention.toml` to disable that source. For native terminals or Herdr, use the provider's hooks. For example, configure `agent-remote hook claude` on `PermissionRequest`, `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd`. Use the corresponding agent name and supported events for other CLIs. A completion of the permission hook alone does not resolve the prompt.
 
-`what_needs_me` and `read_session` show a safe question, action, age and local step. The question is a summary from a fixed list. Review the actual command on the computer. The server cannot answer these requests. A manual decision is separate and never approves a permission prompt.
+`what_needs_me` and `read_session` show a safe question, action, age and local step. The question is a summary from a fixed list. Review the actual command on the computer. The server cannot grant permission. A manual decision is separate and never approves a permission prompt.
 
 With [attention alerts](notifications.md#attention-alerts) enabled, a confirmed permission event bypasses the two-scan screen check. A private database entry reserves the alert across restarts. A known failure can retry after a minute. An interrupted send stays marked `sending` because delivery is uncertain. Check the device before repeating it. Command success confirms local dispatch only. The log records dispatch, failure, disabled policy or resolution without command arguments.
+
+### Decline a Codex request
+
+This option is off by default. Use an authenticated HTTP server with `--allow-control`, cmux or Herdr, and a private [immediate notification command](notifications.md#immediate-alerts). The command must receive the message only through standard input with `stdin = "{message}"`. Use a destination only you can read. Enable `codex_decline = true` at the top of the private `attention.toml` (mode `600`), restart the server and refresh the connector. Set `decline_permission` to always ask. Leave it disabled if agents can read the notification channel, change the server or control its account.
+
+1. Ask for a briefing. For a recognized Codex dialog, `what_needs_me` returns a `permission_id`. Ask to decline that specific request.
+2. The control client calls `decline_permission(session_id, permission_id)`. Check the six-character reference and session in the private notification. Give the eight digits only to the same control client, which repeats the call with `code`. Ignore unexpected requests. Each code permits one attempt within two minutes. Restarting invalidates it.
+3. Check `status` and `delivery` separately. The server rechecks the original session, terminal, pending call and displayed question, then sends Escape once. Only after Codex records the matching cancellation does it tell the agent to use a permitted alternative or wait. A draft can leave the follow-up queued. Check the receipt before doing anything else.
+
+Supported dialogs display the complete English command or file edit and explicitly identify Escape as refusal. Grouped calls also require a permission event. Missing transcripts, ambiguous calls, changed prompts and unsupported dialogs require local review. A final screen check and a terminal keypress cannot be atomic. If cancellation is uncertain, the server reports it and never retries automatically.
+
+The control credential identifies a client. The separate notification checks possession of the private channel. This cannot defend against an agent that controls the same operating system account or can read private notifications. Never share notification codes with agents. Keep existing deny rules in place.
+
+### Fewer interruptions
+
+Use stored test results or a local read-only status report for routine checks. Keep temporary output inside the workspace. For repeated requests, identify the operation and give it only the access it needs. An approved test runner can execute changing project code. Keep deployment, credential access and changes outside the workspace under personal review.
 
 ### Optional Claude Remote Control link
 

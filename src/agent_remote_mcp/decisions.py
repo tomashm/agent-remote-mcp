@@ -31,6 +31,7 @@ class RemoteControl(BaseModel, extra="forbid"):
 
 
 class History(BaseModel, extra="forbid"):
+    codex_decline: StrictBool = False
     cmux_events: StrictBool = True
     remote_control: dict[
         Annotated[str, Field(pattern=r"^claude/[a-f0-9-]{36}$")], RemoteControl
@@ -85,6 +86,8 @@ def database() -> Generator[sqlite3.Connection]:
         db.execute("""CREATE TABLE IF NOT EXISTS deadlines(
             mission TEXT PRIMARY KEY, due REAL NOT NULL, claimed REAL, attempts TEXT,
             checked REAL, report TEXT, alert TEXT NOT NULL DEFAULT 'pending')""")
+        db.execute("""CREATE TABLE IF NOT EXISTS declines(
+            id TEXT PRIMARY KEY, created REAL NOT NULL, state TEXT NOT NULL)""")
         yield db
 
 

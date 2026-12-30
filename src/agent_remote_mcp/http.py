@@ -1,5 +1,6 @@
 """Single-user authentication for the HTTP MCP endpoint."""
 
+import hashlib
 import os
 import re
 import secrets
@@ -19,6 +20,7 @@ from .branding import ICON_PATH, icon_response
 ORIGINS = ["https://claude.ai", "https://chatgpt.com"]
 CHALLENGE = f'Bearer realm="{SERVER_NAME}"'
 ACCESS_HEADER = "X-Agent-Remote-Access"
+CONTROL_ACTOR = "agent_remote.control_actor"
 
 
 class Access(StrEnum):
@@ -145,6 +147,8 @@ def authenticated(
                 await Response(status_code=503)(scope, receive, private)
                 return
             if secrets.compare_digest(candidate.encode(), key.encode()):
+                if access is Access.CONTROL:
+                    scope[CONTROL_ACTOR] = "key:" + hashlib.sha256(key.encode()).hexdigest()
                 await app(scope, receive, private)
                 return
         elif oauth and auth and len(candidate) == 43:
@@ -154,6 +158,8 @@ def authenticated(
                 await Response(status_code=503)(scope, receive, private)
                 return
             if token and token.resource == oauth.resource and token.scopes == [oauth.scope]:
+                if access is Access.CONTROL and token.client_id:
+                    scope[CONTROL_ACTOR] = "oauth:" + token.client_id
                 await app(scope, receive, private)
                 return
         denial = {"WWW-Authenticate": challenge, ACCESS_HEADER: access.value}

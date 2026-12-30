@@ -404,6 +404,7 @@ def main() -> None:
                 notifications = Notifications(backend, settings)
         server = build_server(
             backend,
+            control_http=mode is Access.CONTROL and args.command == "serve",
             read_only=mode is Access.READ,
             oauth_hostname=args.oauth_hostname if args.command == "serve" else None,
             vpn_host=address if args.command == "serve" and args.vpn is not None else None,

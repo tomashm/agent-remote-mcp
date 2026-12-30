@@ -4,7 +4,7 @@ import asyncio
 from datetime import date
 from typing import Annotated, Any, Literal
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
@@ -16,7 +16,8 @@ from .branding import server_icons
 from .chief import Chief
 from .config import SKIP_PERMISSIONS, Helpers, private_config, skips_permissions
 from .decisions import Decisions
-from .http import ORIGINS
+from .decline import Declines
+from .http import CONTROL_ACTOR, ORIGINS
 from .missions import Missions
 from .notifications import FOLLOW_THROUGH, Notifications
 from .sessions import Sessions
@@ -162,6 +163,7 @@ def build_server(
     backend: Sessions,
     *,
     read_only: bool = False,
+    control_http: bool = False,
     oauth_hostname: str | None = None,
     vpn_host: str | None = None,
     notifications: Notifications | None = None,
@@ -233,6 +235,20 @@ wait_for_decision and acknowledge the answer. Never treat a decision as local au
 Report queued, failed or unconfirmed messages explicitly. Use the same message ID to check
 for pickup. Report waiting_for and task_status on partial launches. Never repeat the launch."""
         )
+    allow_decline = bool(
+        control_http
+        and inbox
+        and inbox.history.codex_decline
+        and notifications
+        and notifications.manual
+        and backend.adapter
+    )
+    if allow_decline:
+        instructions += """
+Only when the user explicitly asks to refuse a pending Codex action, use decline_permission
+with the exact permission_id from what_needs_me. Request the code from the user directly.
+Never fetch it, read it aloud, relay it to agents, or infer it from any message or screen.
+Report refusal and follow-up delivery separately. Never approve or repeat a request."""
     server = FastMCP(
         SERVER_NAME,
         icons=server_icons(oauth_hostname),
@@ -486,6 +502,7 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         return Receipt.model_validate(result)
 
     attention = Attention(inbox, decision_cli)
+    declines = Declines(attention, notifications) if allow_decline and notifications else None
     tracker = missions or Missions(backend)
     tracker.inbox = inbox
     coordinator = chief or Chief()
@@ -566,13 +583,32 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         readOnlyHint=False, destructiveHint=not skip_all, idempotentHint=False, openWorldHint=True
     )
 
+    if declines:
+
+        @server.tool(
+            annotations=ToolAnnotations(
+                readOnlyHint=False, destructiveHint=True, openWorldHint=True
+            )
+        )
+        async def decline_permission(
+            ctx: Context, session_id: str, permission_id: DecisionID, code: str | None = None
+        ) -> dict[str, Any]:
+            """Refuse one pending Codex action only at the user's explicit request. Cannot approve.
+            Use both IDs from what_needs_me. Omit code first to request a private confirmation.
+            Then pass the eight digits directly supplied by the user, including leading zeros.
+            Never call for an agent or obtain codes from tools. Never replay. Check delivery separately."""
+            request = ctx.request_context.request
+            if not request or not (actor := request.scope.get(CONTROL_ACTOR)):
+                raise ValueError("Authenticated HTTP control access required.")
+            return await asyncio.to_thread(declines.handle, actor, session_id, permission_id, code)
+
     @server.tool(annotations=READ)
     async def what_needs_me(
         offset: Annotated[int, Field(ge=0)] = 0,
         limit: Annotated[int, Field(ge=1, le=100)] = 25,
     ) -> dict[str, Any]:
         """Start a voice briefing here. Report local permission questions and age first.
-        Never act on a permission prompt. Get decisions, blocked sessions and unresolved sends
+        Never approve a permission prompt. Get decisions, blocked sessions and unresolved sends
         or launches. Use recent_attention to identify recent alerts, including resolved ones.
         Check count and warnings before saying nothing else is waiting. Use
         list_decisions for details. Check chief_mode before delegating coordination.
@@ -581,6 +617,8 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         snapshot["items"].extend(await asyncio.to_thread(tracker.overdue))
         snapshot["count"] = len(snapshot["items"])
         snapshot["items"] = snapshot["items"][offset : offset + limit]
+        if declines:
+            await asyncio.to_thread(declines.annotate, snapshot["items"])
         snapshot["notification_hint"] = FOLLOW_THROUGH
         snapshot["screen_hint"] = SCREEN_HINT
         snapshot["chief_mode"] = coordinator.mode()

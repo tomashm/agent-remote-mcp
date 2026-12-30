@@ -101,6 +101,7 @@ class AttentionEvent(BaseModel):
 
 
 class SessionInfo(SessionFields):
+    permission: dict[str, Any] | None = None
     id: str
     last_attention: AttentionEvent | None = None
 
@@ -188,6 +189,8 @@ State gaps and conflicts. Route work directly to its intended agent without an i
         fallback = helpers.instructions()
         instructions += """
 For a voice briefing, start with what_needs_me. Lead with open decisions, then blocked
+agents. For a permission item give its safe question, age and local step. Never approve
+permissions, enter keys or send another agent to approve them. Then cover remaining
 sessions and overdue deliveries. Use list_decisions for context. Only read IDs aloud if asked.
 Check chief_mode. When active, use chief_log or ask_chief for coordination. Otherwise
 follow sessions directly. After a failure, verify receipts before taking over. The chief
@@ -236,6 +239,19 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
     )
 
     def permissions(row: dict, pending: set[tuple[str, str]]) -> dict:
+        if row.get("permission"):
+            row.update(
+                state="needs_input",
+                can_send=False,
+                can_interrupt=False,
+                screen=None,
+                recovery={
+                    "observed_state": "needs_input",
+                    "attempts": ["permission event"],
+                    "needs_user": "local permission",
+                    "next_step": row["permission"]["next"],
+                },
+            )
         if (row["project"], row["id"]) in pending:
             row.update(state="needs_input", can_send=False, can_interrupt=False)
         if read_only:
@@ -266,6 +282,9 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         sessions, warnings = await asyncio.to_thread(backend.list_sessions, previews)
         pending = await asyncio.to_thread(inbox.pending) if inbox else set()
         if inbox:
+            requests = await asyncio.to_thread(inbox.feed.current)
+            for session in sessions:
+                session["permission"] = requests.get((session["project"], session["id"]))
             observed = {
                 (row["project"], row["id"]): "Agent needs input"
                 if row["state"] == "needs_input"
@@ -319,6 +338,9 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
                 result["recovery"]["attempts"].insert(0, "cmux receipt unavailable")
         pending = await asyncio.to_thread(inbox.pending) if inbox else set()
         if inbox:
+            result["permission"] = (await asyncio.to_thread(inbox.feed.current)).get(
+                (result["project"], result["id"])
+            )
             history = await asyncio.to_thread(inbox.recent, {})
             result["last_attention"] = history.get((result["project"], result["id"]))
         if result.get("screen"):
@@ -361,6 +383,10 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
             if result.get("delivery") is None:
                 message_id = None
             pending = await asyncio.to_thread(inbox.pending) if inbox else set()
+            if inbox:
+                result["permission"] = (await asyncio.to_thread(inbox.feed.current)).get(
+                    (result["project"], result["id"])
+                )
             return Details.model_validate(permissions(result, pending))
 
         timer = asyncio.timeout(timeout_seconds)
@@ -381,7 +407,11 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
                         changed.append("replies")
                     if current.direct_replies:
                         changed.append("direct_replies")
-                    if changed or (current.one_shot and current.state != "working"):
+                    if (
+                        changed
+                        or current.permission
+                        or (current.one_shot and current.state != "working")
+                    ):
                         break
                     await asyncio.sleep(min(1.0, timeout_seconds / 2))
                     current = await poll()
@@ -452,6 +482,7 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
     if helpers.computer_use:
         attention.screen_helpers = helpers.screen_helpers
     if notifications:
+        notifications.permission_check = inbox.feed.check
         notifications.record = inbox.record
         config = notifications.config
         if config.notify_on_attention and not notifications.manual:
@@ -529,7 +560,8 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         offset: Annotated[int, Field(ge=0)] = 0,
         limit: Annotated[int, Field(ge=1, le=100)] = 25,
     ) -> dict[str, Any]:
-        """Start a voice briefing here. Get decisions, blocked sessions and unresolved sends
+        """Start a voice briefing here. Report local permission questions and age first.
+        Never act on a permission prompt. Get decisions, blocked sessions and unresolved sends
         or launches. Use recent_attention to identify recent alerts, including resolved ones.
         Check count and warnings before saying nothing else is waiting. Use
         list_decisions for details. Check chief_mode before delegating coordination.
@@ -809,6 +841,8 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
     async def interrupt_session(session_id: str) -> dict[str, Any]:
         """Stop a running turn when can_interrupt is true. Before interrupting, double-check
         that the user wants to stop this exact session's current turn. Check state afterward."""
+        if any(sid == session_id for _, sid in await asyncio.to_thread(inbox.feed.current)):
+            raise ValueError("Review the permission request locally.")
         return await asyncio.to_thread(backend.interrupt, session_id)
 
     return server

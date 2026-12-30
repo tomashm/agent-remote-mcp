@@ -9,7 +9,7 @@ from typing import Literal
 
 from .backend import Live, State, timestamp, uuid
 
-type Provider = Literal["agy", "codex"]
+type Provider = Literal["agy", "codex", "claude"]
 STATES: dict[str, State] = {
     "SessionStart": "idle",
     "UserPromptSubmit": "working",
@@ -45,10 +45,24 @@ def record(agent: Provider, data: dict) -> None:
     if not uid:
         return
     dest = directory() / f"{agent}-{uid}.json"
+    from .signals import CLOSE, action
+
+    marker = dest.with_suffix(".permission")
+    if event == "PermissionRequest" or (event in CLOSE and marker.exists()):
+        if event == "PermissionRequest" and cwd and Path(cwd).is_absolute():
+            signal = {"cwd": cwd, "tool": action(data.get("tool_name") or data.get("toolName"))}
+        elif marker.is_file() and not marker.is_symlink():
+            signal = {"cwd": json.loads(marker.read_bytes())["cwd"]}
+        else:
+            return
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=dest.parent, mode="w", delete=False) as f:
+            json.dump({**signal, "event": event}, f)
+        os.replace(f.name, marker)
     if event == "SessionEnd":
         dest.unlink(missing_ok=True)
         return
-    if event not in STATES or not cwd or not Path(cwd).is_absolute():
+    if event not in STATES or not cwd or not Path(cwd).is_absolute() or agent == "claude":
         return
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=dest.parent, mode="w", delete=False) as file:

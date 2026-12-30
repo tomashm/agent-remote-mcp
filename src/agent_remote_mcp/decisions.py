@@ -12,7 +12,7 @@ import time
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, Field, StrictBool
 
@@ -25,7 +25,16 @@ from .sessions import Sessions
 ACK_TIMEOUT = 60
 
 
+class RemoteControl(BaseModel, extra="forbid"):
+    url: str = Field(pattern=r"^https://claude\.ai/code/[A-Za-z0-9_-]{8,128}$")
+    native_push: StrictBool = False
+
+
 class History(BaseModel, extra="forbid"):
+    cmux_events: StrictBool = True
+    remote_control: dict[
+        Annotated[str, Field(pattern=r"^claude/[a-f0-9-]{36}$")], RemoteControl
+    ] = {}
     retention_days: int = Field(default=7, ge=0, le=365, strict=True)
     include_summary: StrictBool = True
 
@@ -61,6 +70,10 @@ def database() -> Generator[sqlite3.Connection]:
             push_after REAL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS working(
             root TEXT NOT NULL, session TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(root,session))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS permissions(
+            root TEXT NOT NULL, session TEXT NOT NULL, created REAL NOT NULL,
+            action TEXT NOT NULL, closed REAL, alert TEXT DEFAULT 'pending', attempted REAL,
+            PRIMARY KEY(root,session))""")
         yield db
 
 
@@ -93,7 +106,10 @@ def describe(row: sqlite3.Row) -> dict[str, Any]:
 
 class Decisions:
     def __init__(self, backend: Sessions, notifications: Notifications | None):
+        from .signals import Feed
+
         self.backend = backend
+        self.feed = Feed(self)
         self.notifications = notifications
         self.wake: threading.Event | None = None
         self.history = private_config("attention", History) or History()
@@ -366,12 +382,14 @@ class Decisions:
             return {"decisions": [describe(row) for row in rows], "count": count}
 
     def pending(self) -> set[tuple[str, str]]:
-        path = Path.home() / ".config/agent-remote-mcp/decisions.sqlite3"
-        if not self.backend.roots or not path.exists():
+        if not self.backend.roots:
             return set()
+        pending = set(self.feed.current())
         with database() as db:
             rows = db.execute("SELECT DISTINCT root,session FROM decisions WHERE answer IS NULL")
-            return {(Path(row["root"]).name, row["session"]) for row in rows if self.allowed(row)}
+            return pending | {
+                (Path(row["root"]).name, row["session"]) for row in rows if self.allowed(row)
+            }
 
     def answer(self, uid: str, answer: str) -> dict[str, Any]:
         validate_prompt(answer)

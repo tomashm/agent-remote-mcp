@@ -223,6 +223,7 @@ class Notifications:
         self.watches: dict[tuple[str, str | None], Watch] = {}
         self.started: dict[str, float] = {}
         self.needs_input: set[str] = set()
+        self.permission_check: Callable[[], set[str]] | None = None
         self.attention_check: Callable[[set[str]], None] | None = None
         self.record: Callable[[str, str, str, str], None] | None = None
         self.next_check = 0.0
@@ -300,6 +301,7 @@ class Notifications:
         self.thread.join(timeout=2)
 
     def check(self) -> None:
+        permissions = self.permission_check() if self.permission_check else set()
         with self.lock:
             pending = self.watches.copy()
         sent = set()
@@ -307,6 +309,8 @@ class Notifications:
             if self.stopped.is_set():
                 return
             session_id, message_id = key
+            if session_id in permissions:
+                continue
             if watch.pending is not None:
                 self.finish(key, watch, sent)
                 continue
@@ -336,7 +340,7 @@ class Notifications:
         if self.config.notify_on_input and not self.stopped.is_set():
             sessions, warnings = self.backend.list_sessions(False)
             current = {s["id"] for s in sessions if s["state"] == "needs_input"}
-            for session_id in current - self.needs_input - sent:
+            for session_id in current - self.needs_input - sent - permissions:
                 try:
                     details = self.backend.read(session_id, 1, False, None)
                 except (OSError, ValueError, KeyError, TypeError):

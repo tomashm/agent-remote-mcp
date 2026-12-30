@@ -176,6 +176,8 @@ class Attention:
         return result
 
     def send(self, sid: str, text: str, *, idle_in: Path | None = None) -> dict:
+        if any(session == sid for _, session in self.inbox.feed.current()):
+            raise NotIdle("A permission request must be reviewed locally.")
         if any(session == sid for _, session in self.inbox.pending()):
             raise NotIdle(
                 "This agent is waiting for a decision. Use list_decisions and answer_decision."
@@ -291,6 +293,8 @@ class Attention:
             )
 
     def ask_helper(self, sid: str, helper: str, question: str | None, choice: str | None) -> dict:
+        if any(session == sid for _, session in self.inbox.feed.current()):
+            raise ValueError("A permission request must be reviewed locally.")
         session, root = self.backend.resolve(sid)
         terminal = session.terminal
         if (
@@ -450,7 +454,8 @@ class Attention:
         live, warnings = self.backend.external()
         questions = self.inbox.listing(False, 0, -1)["decisions"]
         questions.sort(key=lambda q: q["status"] != "open")
-        items = []
+        permissions = self.inbox.feed.current()
+        items = list(permissions.values())
         for question in questions:
             # The briefing omits answers, long context and all pickup credentials.
             item = {k: v for k, v in question.items() if k not in {"answer", "details"}}
@@ -466,6 +471,7 @@ class Attention:
                 item["next"] = "resume_decision"
             items.append(item)
         pending = {(q["project"], q["session_id"]) for q in questions if q["status"] == "open"}
+        pending.update(permissions)
         observed = {}
         states = {}
         now = time.monotonic()
@@ -518,7 +524,7 @@ class Attention:
         )
         for item in items:
             entry = live.get(item["session_id"])
-            if entry and entry[1].name == item["project"]:
+            if entry and entry[1].name == item["project"] and item["kind"] != "permission":
                 item["title"] = entry[0].title[:100]
                 if (
                     item["kind"] == "message"

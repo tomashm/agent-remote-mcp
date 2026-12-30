@@ -234,7 +234,7 @@ def main() -> None:
             "--allow-control", action="store_true", help="Use the server's control key."
         )
     hook = commands.add_parser("hook", help="Record a native lifecycle event from stdin")
-    hook.add_argument("agent", choices=["agy", "codex"])
+    hook.add_argument("agent", choices=["agy", "codex", "claude"])
     tunnel = commands.add_parser(
         "share", help="Share an existing local server through Cloudflare Tunnel"
     )

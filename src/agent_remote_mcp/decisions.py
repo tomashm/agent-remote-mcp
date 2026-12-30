@@ -74,6 +74,14 @@ def database() -> Generator[sqlite3.Connection]:
             root TEXT NOT NULL, session TEXT NOT NULL, created REAL NOT NULL,
             action TEXT NOT NULL, closed REAL, alert TEXT DEFAULT 'pending', attempted REAL,
             PRIMARY KEY(root,session))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS launches(
+            id TEXT PRIMARY KEY, mission TEXT NOT NULL, root TEXT NOT NULL,
+            agent TEXT NOT NULL, created REAL NOT NULL, request TEXT, adapter TEXT,
+            target TEXT, anchor TEXT, session TEXT, pid INTEGER, status TEXT NOT NULL,
+            state TEXT, submitted TEXT DEFAULT 'unconfirmed', UNIQUE(root,request))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS participants(
+            start TEXT NOT NULL, session TEXT NOT NULL, seen REAL NOT NULL,
+            state TEXT NOT NULL, worktree INTEGER, PRIMARY KEY(start,session))""")
         yield db
 
 

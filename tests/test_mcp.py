@@ -43,6 +43,7 @@ WRITE = {
     "ask_helper",
 }
 DECISIONS = {
+    "list_missions",
     "chief_log",
     "ask_chief",
     "list_decisions",
@@ -112,7 +113,8 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
                 "spawn_agent", {"project": "example", "agent": "claude", "task": "test"}
             )
             assert isinstance(response, tuple) and isinstance(response[1], dict)
-            self.assertIsNone(response[1]["launch_id"])
+            self.assertEqual(response[1]["launch_id"], response[1]["start_id"])
+            self.assertEqual(response[1]["registration"], "registering")
             self.assertEqual(response[1]["waiting_for"], "sign-in")
             self.assertFalse(response[1]["can_send"])
         config.write_text("prefer_claude_chrome=false")
@@ -545,7 +547,7 @@ class LocalClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(annotations.readOnlyHint, False)
             self.assertEqual(
                 set(tools["spawn_agent"].inputSchema["properties"]),
-                {"project", "agent", "task", "one_shot"},
+                {"project", "agent", "task", "one_shot", "mission_id", "request_id"},
             )
             config.write_text("[claude]\nskip_permissions = false")
             for agent in expected:
@@ -780,6 +782,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                             tool.name
                             in READ
                             | {
+                                "list_missions",
                                 "list_decisions",
                                 "what_needs_me",
                                 "wait_for_events",

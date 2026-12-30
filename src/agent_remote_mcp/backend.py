@@ -1,6 +1,7 @@
 """Shared session identity, project boundaries and terminal capabilities."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import Literal
 from uuid import UUID
 
 type Agent = Literal["claude", "codex", "agy"]
+type BindTerminal = Callable[[str, str], None]
 type State = Literal["working", "idle", "needs_input", "unknown", "failed", "interrupted"]
 type Adapter = Literal["cmux", "herdr"]
 

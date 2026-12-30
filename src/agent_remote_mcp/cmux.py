@@ -20,6 +20,7 @@ from . import composer
 from .backend import (
     AGENTS,
     Agent,
+    BindTerminal,
     DeliveryUnconfirmed,
     Live,
     NotIdle,
@@ -70,7 +71,12 @@ def launch_root(session: Live, roots: dict[str, Path], native: Sequence[Live] = 
 
 
 def spawn(
-    root: Path, agent: Agent, task: str, extra_args: tuple[str, ...], roots: dict[str, Path]
+    root: Path,
+    agent: Agent,
+    task: str,
+    extra_args: tuple[str, ...],
+    roots: dict[str, Path],
+    bind: BindTerminal | None = None,
 ) -> Live | Startup | None:
     """Only fall back before submitting a workspace creation request."""
     try:
@@ -100,6 +106,8 @@ def spawn(
         surface = workspace.get("surface_id")
         if not isinstance(surface, str) or not uuid(surface):
             raise ValueError("Missing launch surface. Check cmux before retrying.")
+        if bind and (workspace_id := uuid(workspace.get("workspace_id"))):
+            bind(surface, workspace_id)
         marker = workspace_marker(workspace.get("workspace_id"))
         if marker:
             # Remember only the workspace ID. cmux supplies the per-session launch path.

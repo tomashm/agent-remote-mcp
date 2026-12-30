@@ -27,8 +27,6 @@ def directory() -> Path:
 
 def record(agent: Provider, data: dict) -> None:
     """Persist identifiers and paths only. Never copy the raw event or return instructions."""
-    if os.getenv("AGENT_REMOTE_MANAGED") or data.get("agent_id"):
-        return
     if agent == "agy":
         uid = uuid(data.get("conversationId"))
         if data.get("rootConversationId") and data["rootConversationId"] != uid:
@@ -43,6 +41,12 @@ def record(agent: Provider, data: dict) -> None:
         cwd = data.get("cwd")
         transcript = data.get("transcript_path")
     if not uid:
+        return
+    if cwd and (os.getenv("AGENT_REMOTE_SESSION_ID") or os.getenv("HERDR_PANE_ID")):
+        from .missions import observe_hook
+
+        observe_hook(f"{agent}/{uid}", Path(cwd), STATES.get(event, "unknown"))
+    if os.getenv("AGENT_REMOTE_MANAGED") or data.get("agent_id"):
         return
     dest = directory() / f"{agent}-{uid}.json"
     from .signals import CLOSE, action

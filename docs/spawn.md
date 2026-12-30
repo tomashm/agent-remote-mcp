@@ -1,5 +1,17 @@
 # Flags for spawned agents
 
+## Missions
+
+Each `spawn_agent` call reserves a `start_id` before launch. Omit `mission_id` for a new mission. Supply the returned mission ID to group additional agents in that project. For retry protection, generate a unique 24-character lowercase hexadecimal `request_id` before calling and reuse it only for the same request. A duplicate returns the existing mission reference without starting another agent.
+
+Use `list_missions` to check progress. When `registration` is `confirmed`, use the session ID with the usual tools. During registration the receipt points to the start ID. A failed registration means the server could not establish control. The process may still be running. Inspect the original terminal and never repeat a task just because confirmation is missing. A task can also be marked `not_submitted`.
+
+The server records terminal identities and checks late registrations against the original cmux surface and workspace or Herdr pane and unique agent name. For shared terminals, the cmux journal can identify additional sessions. Native child processes and Herdr panes can report through [hooks](hooks.md) when they inherit the parent session or pane identifier. A linked Git checkout needs matching forward and reverse metadata. Observation-only entries report the last event. They never add project access or terminal controls. Helpers with no verifiable link are invisible. Prefer explicit mission IDs.
+
+Receipts persist in the private decision database. In `~/.config/agent-remote-mcp/missions.toml` (mode `600`), set `registration_seconds` (default 90) and `retention_days` (default 7). Retention also limits retry protection. Restart after changes.
+
+## Agent flags
+
 By default the server adds no extra arguments. To set per-agent flags, create `~/.config/agent-remote-mcp/spawn.toml` with permissions `600`. Restart `serve` or `stdio` after editing it. Read-only servers ignore this file.
 
 ```toml

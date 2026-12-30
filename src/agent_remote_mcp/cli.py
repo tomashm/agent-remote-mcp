@@ -303,6 +303,7 @@ def main() -> None:
     backend = None
     notifications = None
     chief = None
+    missions = None
     try:
         if args.command in ("notify", "decide"):
             mode = Access.CONTROL if args.allow_control else Access.LOCAL
@@ -384,6 +385,7 @@ def main() -> None:
         from .chief import Chief
         from .config import load_spawn_args
         from .http import authenticated
+        from .missions import Missions
         from .notifications import Notifications, load_config
         from .server import build_server
 
@@ -397,6 +399,7 @@ def main() -> None:
         if mode is not Access.READ:
             backend.direct.spawn_args = load_spawn_args()
             chief = Chief()
+            missions = Missions(backend)
             if settings := load_config():
                 notifications = Notifications(backend, settings)
         server = build_server(
@@ -406,6 +409,7 @@ def main() -> None:
             vpn_host=address if args.command == "serve" and args.vpn is not None else None,
             notifications=notifications,
             chief=chief,
+            missions=missions,
             decision_cli=(
                 f"agent-remote decide --port {args.port}"
                 + (" --allow-control" if mode is Access.CONTROL else "")
@@ -415,6 +419,8 @@ def main() -> None:
         )
         if chief:
             chief.start()
+        if missions:
+            missions.thread.start()
         if notifications:
             notifications.thread.start()
         if args.command == "stdio":
@@ -463,6 +469,8 @@ def main() -> None:
     except (OSError, ValueError) as exc:
         parser.exit(1, f"agent-remote: {exc}\n")
     finally:
+        if missions is not None and missions.thread.is_alive():
+            missions.close()
         if chief is not None:
             chief.close()
         if notifications is not None:

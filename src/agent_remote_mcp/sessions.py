@@ -11,6 +11,7 @@ from . import cmux, codex, herdr, hooks, recovery, transcripts
 from .backend import (
     Adapter,
     Agent,
+    BindTerminal,
     DeliveryUnconfirmed,
     Live,
     NotIdle,
@@ -165,19 +166,21 @@ class Sessions:
         self.direct = Direct(roots)
         self._command_lock = threading.Lock()
 
-    def spawn(self, project: str, agent: Agent, task: str) -> dict:
+    def spawn(
+        self, project: str, agent: Agent, task: str, *, bind: BindTerminal | None = None
+    ) -> dict:
         root = get_project(self.roots, project)
         if self.direct.closed:
             raise ValueError("The server is shutting down.")
         flags = self.direct.spawn_args.get(agent, ())
         if self.adapter == "cmux":
-            session = cmux.spawn(root, agent, task, flags, self.roots)
+            session = cmux.spawn(root, agent, task, flags, self.roots, bind)
             if isinstance(session, Startup):
                 return session.summary(agent, project)
             if session is not None:
                 return launched(session, root)
         elif self.adapter == "herdr":
-            address = herdr.spawn(root, agent, task, flags)
+            address = herdr.spawn(root, agent, task, flags, bind)
             if isinstance(address, Startup):
                 return address.summary(agent, project)
             if address is not None:
@@ -397,7 +400,7 @@ def launched(session: Live, root: Path) -> dict:
         except (OSError, ValueError):
             reason = None
         row["waiting_for"] = reason or "local input"
-    return {**row, "launch_id": session.id}
+    return {**row, "launch_id": session.id, "_pid": session.pid}
 
 
 def describe(session: Live, root: Path, *, recover: bool = True) -> dict:

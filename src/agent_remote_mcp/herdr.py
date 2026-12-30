@@ -11,6 +11,7 @@ from secrets import token_hex
 from .backend import (
     AGENTS,
     Agent,
+    BindTerminal,
     DeliveryUnconfirmed,
     Live,
     NotIdle,
@@ -57,7 +58,11 @@ def submit(address: str, text: str, *, wait: bool = False) -> dict:
 
 
 def spawn(
-    root: Path, agent: Agent, task: str, extra_args: tuple[str, ...]
+    root: Path,
+    agent: Agent,
+    task: str,
+    extra_args: tuple[str, ...],
+    bind: BindTerminal | None = None,
 ) -> tuple[str, str] | Startup | None:
     """Return the new pane and agent name. Only fall back before creating a workspace."""
     try:
@@ -78,6 +83,8 @@ def spawn(
             or Path(pane["cwd"]).resolve() != root
         ):
             raise ValueError("Invalid Herdr pane.")
+        if bind:
+            bind(target_id, name)
         address = name
         try:
             started = command(

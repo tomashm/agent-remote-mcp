@@ -263,9 +263,9 @@ class SharingTests(unittest.TestCase):
                         json={"jsonrpc": "2.0", "method": "tools/list", "id": 1},
                     )
                     self.assertEqual(result.headers["cache-control"], "no-store")
-                    self.assertEqual(
-                        len(result.json()["result"]["tools"]), 4 if access is Access.READ else 18
-                    )
+                    names = {t["name"] for t in result.json()["result"]["tools"]}
+                    self.assertEqual(len(names), 4 if access is Access.READ else 19)
+                    self.assertEqual("list_missions" in names, access is not Access.READ)
                     return json.loads((self.project / "args").read_text())
                 time.sleep(0.03)
         self.fail("Tunnel did not start")

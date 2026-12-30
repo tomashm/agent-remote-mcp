@@ -37,7 +37,8 @@ The server scans bounded sections of live Claude Code, Codex and agy logs. It ca
 
 | Tool | Purpose |
 | --- | --- |
-| `spawn_agent` | Start `claude`, `codex` or `agy` in a project. Set [`one_shot=true`](spawn.md#one-shot-helpers) for a single background task. Use the returned `launch_id` as the session ID. |
+| `spawn_agent` | Start an agent in a [mission](spawn.md#missions). Set [`one_shot=true`](spawn.md#one-shot-helpers) for a single background task. Use `launch_id` as a session ID only for confirmed registration. |
+| `list_missions` | Check durable start receipts, registrations and observed helpers, optionally filtered by `mission_id`. |
 | `ask_session` | Ask for information. An idle agent gets the question directly. A busy agent answers on a disposable fork when supported. |
 | `send_message` | Assign work, relay a decision or send a [slash command](#slash-commands). Use the returned `message_id` with `wait_for_session` when available. An inconclusive send can start an [automatic screen helper](spawn.md#automatic-screen-helpers). |
 | `interrupt_session` | Request cancellation of a running turn. Check its subsequent state. |

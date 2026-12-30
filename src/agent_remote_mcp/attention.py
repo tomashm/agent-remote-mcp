@@ -117,7 +117,7 @@ class Attention:
             status = result["task_status"]
         else:
             return result
-        uid = secrets.token_hex(12)
+        uid = result.get("start_id") or secrets.token_hex(12)
         try:
             with database() as db:
                 if status in ("read", "delivered"):

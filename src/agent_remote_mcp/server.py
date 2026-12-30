@@ -17,6 +17,7 @@ from .chief import Chief
 from .config import SKIP_PERMISSIONS, Helpers, private_config, skips_permissions
 from .decisions import Decisions
 from .http import ORIGINS
+from .missions import Missions
 from .notifications import FOLLOW_THROUGH, Notifications
 from .sessions import Sessions
 
@@ -130,6 +131,9 @@ class WaitResult(Details):
 
 
 class Launch(SessionFields):
+    mission_id: str
+    start_id: str
+    registration: Literal["confirmed", "registering", "failed"]
     screen_hint: str = SCREEN_HINT
     notification_hint: str
     id: str | None
@@ -162,6 +166,7 @@ def build_server(
     notifications: Notifications | None = None,
     decision_cli: str | None = None,
     chief: Chief | None = None,
+    missions: Missions | None = None,
 ) -> FastMCP:
     roots = backend.roots
     inbox = Decisions(backend, notifications) if not read_only else None
@@ -201,6 +206,9 @@ yourself unless the user asks to relay them. Never retry a failed question as a 
 Use send_message for assignments, instructions, decisions and explicit slash commands.
 For fresh code inspection, ask an idle project agent or, when authorized, launch one
 with spawn_agent. A fork only knows saved history. You cannot browse files directly.
+Use list_missions to report launch progress and helpers together. Keep IDs silent.
+For a registering or failed launch verify the original terminal. Never start a replacement
+automatically. A shared terminal is not evidence that a helper can be controlled.
 During an active conversation, check wait_for_events with the briefing's event_cursor,
 then reuse the returned cursor. If concurrent tools are supported, keep a wait open while
 listening. Otherwise poll with timeout_seconds=0 at natural pauses. Briefly mention new
@@ -477,6 +485,7 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         return Receipt.model_validate(result)
 
     attention = Attention(inbox, decision_cli)
+    tracker = missions or Missions(backend)
     coordinator = chief or Chief()
     coordinator.bind(attention)
     if helpers.computer_use:
@@ -785,10 +794,19 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         validate_prompt(text)
         return receipt(await asyncio.to_thread(attention.send, session_id, text))
 
+    @server.tool(annotations=READ)
+    async def list_missions(mission_id: DecisionID | None = None) -> dict[str, Any]:
+        """Check durable launch receipts, session IDs and observed helpers by mission.
+        Registration failure never proves a process stopped. Never replay an uncertain start.
+        Observation-only helpers share a terminal or lack verified controls. Read their last_seen."""
+        return await asyncio.to_thread(tracker.listing, mission_id)
+
     @server.tool(
         annotations=control,
         description=(
-            "Start an agent in the selected checkout. Use session_id=launch_id for follow-up. "
+            "Start a new mission or add a helper with mission_id in the same project. "
+            "Reuse a unique request_id on transport retries. Use list_missions for delayed registration. "
+            "Only after registration use session_id=launch_id for follow-up. "
             + FOLLOW_THROUGH
             + " "
             + ALERT_HINT
@@ -798,8 +816,7 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
             "then exits. Check required integrations are available in background mode. "
             f"Read the final report within {helpers.one_shot_minutes} minutes or before server restart. "
             "Before starting, double-check the project, agent and task against the user's request. "
-            "Check waiting_for and task_status. Use launch_id to check, continue or interrupt. "
-            "If no ID is available, check list_sessions before retrying. "
+            "Check registration, waiting_for and task_status. Never retry uncertain work automatically. "
             + SCREEN_HINT
             + " "
             + fallback
@@ -810,6 +827,8 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
         agent: Agent,
         task: Annotated[str, Field(min_length=1, max_length=8000)],
         one_shot: bool = False,
+        mission_id: DecisionID | None = None,
+        request_id: DecisionID | None = None,
     ) -> Launch:
         validate_prompt(task)
         if helpers.guide_agents and decision_cli:
@@ -819,20 +838,18 @@ for pickup. Report waiting_for and task_status on partial launches. Never repeat
                 "(or []), optional recommendation and needs_local_presence for physical steps. "
                 "Wait for the answer. Keep secrets out. Never bypass local approvals."
             )
-        if one_shot:
-            root = projects.get_project(roots, project)
-            launch = await asyncio.to_thread(backend.direct.spawn, root, agent, task, one_shot=True)
-        else:
-            launch = await asyncio.to_thread(
-                lambda: attention.track(backend.spawn(project, agent, task))
+        launch = await asyncio.to_thread(
+            lambda: attention.track(
+                tracker.spawn(project, agent, task, one_shot, mission_id, request_id)
             )
+        )
         launch["notification_hint"] = (
             "No automatic client notification. Use session_id=launch_id. "
             + FOLLOW_THROUGH
             + " "
             + push_hint
-            if launch.get("launch_id")
-            else "No verified launch_id. Check what_needs_me and list_sessions yourself. "
+            if launch.get("id")
+            else "No verified session yet. Use list_missions with mission_id to follow this start. "
             "Do not repeat the launch. If you cannot identify the session, tell the user."
         )
         return Launch.model_validate(await asyncio.to_thread(attention.started, launch))

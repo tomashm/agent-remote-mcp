@@ -335,6 +335,12 @@ class Refusals(unittest.IsolatedAsyncioTestCase):
         self.notify.assert_not_called()
 
     def enable_handoff(self, age=90):
+        self.enterContext(
+            patch(
+                "agent_remote_mcp.placement.choose",
+                return_value=handoff.placement.Destination(None, "default"),
+            )
+        )
         self.inbox.history.codex_handoff_when_locked = True
         with database() as db:
             db.execute(

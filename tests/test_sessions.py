@@ -296,8 +296,10 @@ class ExistingTests(unittest.TestCase):
                 {"root_pane": pane},
                 {"agent": started},
                 {"agent": started},
+                {"agent": started | {"name": None}},
+                {"agent": started | {"name": None}},
                 {"agent": running},
-                {"agents": [running]},
+                {"snapshot": {"agents": [running]}},
             ]
             launch = hub.spawn("sample", "codex", task)
             calls = [c.args for c in invoke.call_args_list]
@@ -307,8 +309,10 @@ class ExistingTests(unittest.TestCase):
                 calls[2][:7], ("agent", "start", "codex-abc", "--kind", "codex", "--pane", "w2:p1")
             )
             self.assertEqual(calls[2][-3:], ("--", "--model", "example"))
-            self.assertEqual(calls[3], ("agent", "prompt", "codex-abc", " " + task))
-            self.assertEqual(calls[4], ("agent", "get", "codex-abc"))
+            self.assertEqual(calls[4], ("agent", "rename", "w2:p1", "--clear"))
+            self.assertNotIn("--label", calls[1])
+            self.assertEqual(calls[5], ("agent", "prompt", "w2:p1", " " + task))
+            self.assertEqual(calls[6], ("agent", "get", "w2:p1"))
             sid = launch["launch_id"]
             self.assertEqual(sid, f"codex/{self.uid}")
             self.assertTrue(launch["has_screen"] and launch["can_send"])
@@ -375,6 +379,7 @@ class ExistingTests(unittest.TestCase):
                     {"workspaces": []},
                     {"root_pane": self.herdr},
                     {"agent": started | change},
+                    {"agent": started | change | {"name": None}},
                 ]
                 with patch.object(herdr, "run", return_value="Choose your theme"):
                     result = hub.spawn("sample", "claude", "test")
@@ -385,7 +390,6 @@ class ExistingTests(unittest.TestCase):
                 {"terminal_id": "term_other"},
                 {"cwd": str(self.home)},
                 {"agent": "codex"},
-                {"name": "other"},
                 {"pane_id": "w3:p1"},
             ]:
                 invoke.reset_mock()
@@ -401,6 +405,8 @@ class ExistingTests(unittest.TestCase):
                 {"workspaces": []},
                 {"root_pane": self.herdr},
                 {"agent": started},
+                {"agent": started},
+                {"agent": started | {"name": None}},
                 ValueError("lost receipt"),
             ]
             result = hub.spawn("sample", "claude", "test")

@@ -133,6 +133,8 @@ class WaitResult(Details):
 
 class Launch(SessionFields):
     mission_id: str
+    placement_id: str | None = None
+    placement_reason: str = "background"
     deadline: str | None = None
     start_id: str
     registration: Literal["confirmed", "registering", "failed"]
@@ -858,6 +860,8 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         annotations=control,
         description=(
             "Start a new mission or add a helper with mission_id in the same project. "
+            "Use parent_session_id for the exact parent from list_sessions when known. "
+            "This only guides background placement. Check placement_reason in the receipt. "
             "Only set deadline when explicitly requested for a new mission. Use ISO 8601 with time zone. "
             "Helpers inherit it. The server requests a soft interrupt once where safe and reports remaining work. "
             "Reuse a unique request_id on transport retries. Use list_missions for delayed registration. "
@@ -865,8 +869,8 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
             + FOLLOW_THROUGH
             + " "
             + ALERT_HINT
-            + " With cmux or Herdr, opens an interactive "
-            "workspace. Otherwise runs a background turn. Can incur usage and change files. "
+            + " With cmux or Herdr, opens an interactive terminal without focus. "
+            "Otherwise runs a background turn. Can incur usage and change files. "
             "For a single helper task use one_shot=true. Runs once without a terminal, "
             "then exits. Check required integrations are available in background mode. "
             f"Read the final report within {helpers.one_shot_minutes} minutes or before server restart. "
@@ -885,6 +889,7 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         mission_id: DecisionID | None = None,
         request_id: DecisionID | None = None,
         deadline: Annotated[str, Field(max_length=48)] | None = None,
+        parent_session_id: Annotated[str, Field(min_length=1, max_length=160)] | None = None,
     ) -> Launch:
         validate_prompt(task)
         if helpers.guide_agents and decision_cli:
@@ -896,7 +901,16 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
             )
         launch = await asyncio.to_thread(
             lambda: attention.track(
-                tracker.spawn(project, agent, task, one_shot, mission_id, request_id, deadline)
+                tracker.spawn(
+                    project,
+                    agent,
+                    task,
+                    one_shot,
+                    mission_id,
+                    request_id,
+                    deadline,
+                    parent_session_id,
+                )
             )
         )
         launch["notification_hint"] = (

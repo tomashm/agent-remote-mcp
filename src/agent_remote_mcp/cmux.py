@@ -77,6 +77,7 @@ def spawn(
     extra_args: tuple[str, ...],
     roots: dict[str, Path],
     bind: BindTerminal | None = None,
+    window_id: str | None = None,
 ) -> Live | Startup | None:
     """Only fall back before submitting a workspace creation request."""
     try:
@@ -96,10 +97,10 @@ def spawn(
         try:
             workspace = rpc(
                 "workspace.create",
-                title=f"{root.name} · {agent}",
                 cwd=str(root),
                 initial_command=command,
                 focus=False,
+                **({"window_id": window_id} if window_id else {}),
             )
         except (OSError, ValueError) as exc:
             raise ValueError("Launch unconfirmed. Check cmux before retrying.") from exc
@@ -135,7 +136,7 @@ def spawn(
 
 def startup(workspace: dict, agent: Agent, root: Path, launched: bool) -> Startup:
     surface = workspace["surface_id"]
-    name = f"{root.name} · {agent}"
+    name = workspace.get("workspace_id") or surface
     reason = None
     started = False
     with suppress(OSError, ValueError, KeyError, TypeError):
@@ -198,9 +199,7 @@ def external_inbox(*, create: bool) -> dict[str, str]:
                 return {"CMUX_WORKSPACE_ID": workspace, "CMUX_SURFACE_ID": surface}
         if not create:
             return {}
-        new = rpc(
-            "workspace.create", title="Agent Remote MCP Inbox", cwd=str(Path.home()), focus=False
-        )
+        new = rpc("workspace.create", cwd=str(Path.home()), focus=False)
         workspace, surface = new.get("workspace_id"), new.get("surface_id")
         if not workspace or not surface or not uuid(workspace) or not uuid(surface):
             raise InboxUnavailable("cmux did not provide a return address.")

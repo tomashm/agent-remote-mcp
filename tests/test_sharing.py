@@ -429,9 +429,12 @@ elif args==['tree','--all']:
     result=dict(windows=[dict(workspaces=[dict(panes=[dict(surfaces=[tab])])])])
 elif args==['rpc','surface.input_state']:
     result=dict(surface_id=surface,terminal=True,agent=True,state='draft',blocks_typing=True)
-elif args==['agent','list']:
-    result=dict(result=dict(agents=[dict(agent='codex',agent_status='blocked',cwd=cwd,
-        pane_id=surface,terminal_id='term_demo',workspace_id='work',agent_session_id=uid)]))
+elif args==['api','snapshot']:
+    agent=dict(agent='codex',agent_status='blocked',cwd=cwd,tab_id='w1:t1',
+        pane_id=surface,terminal_id='term_demo',workspace_id='w1',agent_session_id=uid)
+    result=dict(result=dict(snapshot=dict(agents=[agent],
+        tabs=[dict(tab_id='w1:t1',label='Notes',number=1)],
+        workspaces=[dict(workspace_id='w1',label='Example')])))
 else:
     Path('unexpected-input').touch()
     sys.exit(1)
@@ -501,6 +504,9 @@ print(json.dumps(result))
                     (session,) = call("list_sessions", state="needs_input")["sessions"]
                     self.assertFalse(session["can_send"] or session["can_interrupt"])
                     if adapter == "herdr":
+                        self.assertEqual(
+                            (session["title"], session["workspace"]), ("Notes", "Example")
+                        )
                         self.stop(process)
                         flags = ("--allow-control", "--resume", decision["id"], "--session-id")
                         wrong = self.cli("decide", *flags, "codex/other")

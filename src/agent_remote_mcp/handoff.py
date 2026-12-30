@@ -13,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import cmux, herdr
+from . import cmux, herdr, placement
 from .backend import Live, project_root
 from .decisions import database
 
@@ -199,7 +199,6 @@ def review_args(uid: str, digest: str, path: Path) -> tuple[str, ...]:
         "--session-id",
         uid,
         "--remote-control",
-        "Review " + uid[:8],
         "--permission-mode",
         "manual",
         "--tools",
@@ -220,10 +219,13 @@ def launch(session: Live, root: Path, roots: dict[str, Path], target: str, comma
         path.touch(mode=0o600)
         path.write_text(command)
         flags = review_args(target.removeprefix("claude/"), fingerprint(str(cwd), command), path)
+        dest = placement.choose(session.terminal.adapter, root, roots, session.id)
         if session.terminal.adapter == "cmux":
-            started = cmux.spawn(cwd, "claude", TASK, flags, roots)
+            started = cmux.spawn(cwd, "claude", TASK, flags, roots, None, dest.id)
+        elif dest.reason == "offline":
+            return
         else:
-            started = herdr.spawn(cwd, "claude", TASK, flags)
+            started = herdr.spawn(cwd, "claude", TASK, flags, None, dest.id)
         if started is not None:
             for _ in range(40):
                 if not path.exists():

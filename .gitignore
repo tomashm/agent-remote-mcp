@@ -10,6 +10,7 @@ read-only-key
 allow-control-key
 notifications.toml
 attention.toml
+placement.toml
 helpers.toml
 chief.toml
 decisions.sqlite3*

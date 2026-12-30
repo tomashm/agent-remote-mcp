@@ -7,7 +7,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 
-from . import cmux, codex, herdr, hooks, recovery, transcripts
+from . import cmux, codex, herdr, hooks, placement, recovery, transcripts
 from .backend import (
     Adapter,
     Agent,
@@ -167,36 +167,55 @@ class Sessions:
         self._command_lock = threading.Lock()
 
     def spawn(
-        self, project: str, agent: Agent, task: str, *, bind: BindTerminal | None = None
+        self,
+        project: str,
+        agent: Agent,
+        task: str,
+        *,
+        bind: BindTerminal | None = None,
+        parent_session_id: str | None = None,
+        mission: tuple[str, ...] = (),
     ) -> dict:
         root = get_project(self.roots, project)
         if self.direct.closed:
             raise ValueError("The server is shutting down.")
         flags = self.direct.spawn_args.get(agent, ())
-        if self.adapter == "cmux":
-            session = cmux.spawn(root, agent, task, flags, self.roots, bind)
+        # Herdr can expose a native conversation ID only after merging by foreground PID.
+        live_rows = (
+            discover("herdr", self.roots)[0]
+            if self.adapter == "herdr" and (parent_session_id or mission)
+            else None
+        )
+        dest = (
+            placement.choose(self.adapter, root, self.roots, parent_session_id, mission, live_rows)
+            if self.adapter
+            else None
+        )
+        if self.adapter == "cmux" and dest:
+            session = cmux.spawn(root, agent, task, flags, self.roots, bind, dest.id)
             if isinstance(session, Startup):
-                return session.summary(agent, project)
+                return dest.receipt(session.summary(agent, project))
             if session is not None:
-                return launched(session, root)
-        elif self.adapter == "herdr":
-            address = herdr.spawn(root, agent, task, flags, bind)
+                return dest.receipt(launched(session, root))
+        elif self.adapter == "herdr" and dest and dest.reason != "offline":
+            address = herdr.spawn(root, agent, task, flags, bind, dest.id)
             if isinstance(address, Startup):
-                return address.summary(agent, project)
-            if address is not None:
-                # Resolve through normal discovery so a foreground PID and a native
-                # conversation map to the same ID that list_sessions will return.
-                live, _ = self.external()
-                for session, owner in live.values():
-                    if (
-                        session.terminal
-                        and (session.terminal.target, session.title) == address
-                        and session.agent == agent
-                        and owner == root
-                    ):
-                        return launched(session, root)
-                return Startup(address[1], True, None, "submitted").summary(agent, project)
-        return self.direct.spawn(root, agent, task)
+                return dest.receipt(address.summary(agent, project))
+            live, _ = self.external()
+            for session, owner in live.values():
+                if (
+                    session.terminal
+                    and (session.terminal.target, session.terminal.terminal_id) == address
+                    and session.agent == agent
+                    and owner == root
+                ):
+                    return dest.receipt(launched(session, root))
+            return dest.receipt(
+                Startup(address[0], True, None, "submitted").summary(agent, project)
+            )
+        return placement.Destination(None, "background").receipt(
+            self.direct.spawn(root, agent, task)
+        )
 
     def external(self) -> tuple[dict[str, tuple[Live, Path]], list[str]]:
         rows, warnings = discover(self.adapter, self.roots)

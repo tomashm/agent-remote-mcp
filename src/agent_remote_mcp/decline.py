@@ -479,7 +479,7 @@ class Declines:
                 db, str(prompt.root), prompt.session.id, "handoff", "Claude review: " + state
             )
         if state in ("received", "submitted", "review_requested"):
-            message = f"Open Review {target[7:15]} in Claude. Check the exact command there. If missing, check the computer."
+            message = "Check the new command review in Claude. Verify the exact command there. If missing, check the computer."
         else:
             message = "Codex declined. Claude review unavailable or unconfirmed. Check locally before retrying."
         self.notifications.notify_user(message, "Codex command review")

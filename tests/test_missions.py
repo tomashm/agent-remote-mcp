@@ -10,7 +10,8 @@ from uuid import uuid4
 from agent_remote_mcp import hooks
 from agent_remote_mcp.backend import Live, Startup, Terminal, timestamp
 from agent_remote_mcp.decisions import database
-from agent_remote_mcp.missions import Missions, checkout
+from agent_remote_mcp.missions import Missions
+from agent_remote_mcp.projects import checkout
 from agent_remote_mcp.sessions import Sessions
 
 
@@ -37,8 +38,8 @@ class MissionTests(unittest.TestCase):
         )
         self.addCleanup(self.hub.direct.close)
 
-    def partial(self, project, agent, task, *, bind):
-        bind(self.surf, self.ws if self.hub.adapter == "cmux" else "task")
+    def partial(self, project, agent, task, *, bind, **placement):
+        bind(self.surf, self.ws if self.hub.adapter == "cmux" else "term_example")
         return Startup("tab", True, None, "unconfirmed").summary(agent, project)
 
     def test_late_registration_and_retry_after_restart(self):
@@ -112,7 +113,7 @@ class MissionTests(unittest.TestCase):
         self.assertEqual(first["registration"], "registering")
         self.assertEqual(len(Missions(self.hub).listing(None)["missions"][0]["agents"]), 2)
 
-    def test_herdr_name_and_pane_and_explicit_helper(self):
+    def test_herdr_terminal_and_pane_and_explicit_helper(self):
         self.hub.adapter = "herdr"
         with patch.object(self.hub, "spawn", side_effect=self.partial):
             r = self.tracker.spawn("sample", "codex", "Task", False, None, None)
@@ -122,7 +123,7 @@ class MissionTests(unittest.TestCase):
             self.root,
             "task",
             "working",
-            terminal=Terminal("herdr", self.surf, "ws", True),
+            terminal=Terminal("herdr", self.surf, "ws", True, terminal_id="term_example"),
         )
         self.live[agent.id] = (agent, self.root)
         with patch.dict(os.environ, HERDR_PANE_ID=self.surf):

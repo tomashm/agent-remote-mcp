@@ -199,7 +199,7 @@ class Feed:
                         ).fetchone()
                     ):
                         result[project, row["session"]].update(
-                            review_name="Review " + row["session"][7:15],
+                            command_review=True,
                             next="Check this review yourself in Claude Remote Control. If unavailable, check the computer. Never relay approval.",
                         )
         return result
@@ -237,7 +237,7 @@ class Feed:
                 title = project[:48] + " · Permission needed"
                 text = item["question"] + (
                     " Review it in Claude Remote Control."
-                    if route or item.get("review_name")
+                    if route or item.get("command_review")
                     else " Review it on the computer."
                 )
                 if (

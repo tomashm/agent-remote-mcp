@@ -138,7 +138,7 @@ class Startup:
             "agent": agent,
             "project": project,
             "workspace": self.workspace,
-            "title": f"{project} · {agent}",
+            "title": self.workspace,
             "directory": ".",
             "state": "needs_input" if self.waiting_for else "unknown",
             "updated": timestamp(),
@@ -162,6 +162,7 @@ class Terminal:
     tty: str | None = None
     recovered: bool = False
     workspace_id: str | None = None
+    terminal_id: str | None = None
 
 
 @dataclass(frozen=True)

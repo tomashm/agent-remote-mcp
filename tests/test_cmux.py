@@ -67,6 +67,7 @@ class AgentTests(unittest.TestCase):
             terminal=Terminal("cmux", SURFACE, "Work", True),
         )
         self.hub = Sessions(self.roots, "cmux")
+        self.enterContext(patch("agent_remote_mcp.cmux.cmux", return_value={"windows": []}))
         self.enterContext(patch("agent_remote_mcp.sessions.claude_sessions", return_value=[]))
         self.enterContext(patch("agent_remote_mcp.codex.discover", return_value=[]))
 
@@ -218,6 +219,7 @@ class AgentTests(unittest.TestCase):
                 return INPUT
             self.assertEqual(method, "workspace.create")
             self.assertFalse(params["focus"])
+            self.assertNotIn("title", params)
             self.assertEqual(params["cwd"], str(self.root))
             self.assertNotIn(task, json.dumps(params))
             self.assertNotIn(flags[1], params["initial_command"])
@@ -767,9 +769,7 @@ class AgentTests(unittest.TestCase):
             rpc.assert_not_called()
             with patch.object(cmux, "outgoing", return_value={"state": "delivered"}):
                 cmux.message(replace(self.session, agent="claude"), "one")
-            rpc.assert_called_once_with(
-                "workspace.create", title="Agent Remote MCP Inbox", cwd=str(self.home), focus=False
-            )
+            rpc.assert_called_once_with("workspace.create", cwd=str(self.home), focus=False)
             cmd.assert_called_once_with("agent-msg", SURFACE, "-", stdin="one", extra_env=address)
             helper.return_value = None
             cmd.return_value = json.dumps({"id": UID, "recipient_surface_id": SURFACE})

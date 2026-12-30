@@ -19,7 +19,7 @@ from . import cmux, herdr
 from .backend import Agent, Live, same_uuid, startup_prompt, timestamp, visible_prompt
 from .config import private_config
 from .decisions import Decisions, History, database
-from .projects import get_project
+from .projects import checkout, get_project
 from .sessions import Sessions
 from .signals import decode_session
 
@@ -28,36 +28,6 @@ class Policy(BaseModel, extra="forbid"):
     registration_seconds: int = Field(default=90, ge=30, le=600, strict=True)
     retention_days: int = Field(default=7, ge=1, le=90, strict=True)
     interrupt_grace_seconds: int = Field(default=60, ge=0, le=600, strict=True)
-
-
-def checkout(root: Path, cwd: Path) -> bool:
-    """Require both directions of the Git link. Never run project code or expand roots."""
-    try:
-        if not cwd.is_absolute() or cwd.resolve(strict=True) != cwd:
-            return False
-        owner = next((p for p in (cwd, *cwd.parents) if p == root or (p / ".git").exists()), None)
-        if owner == root:
-            return True
-        if not owner:
-            return False
-        link = owner / ".git"
-        if not link.is_file() or link.is_symlink() or link.stat().st_size > 4096:
-            return False
-        prefix, _, target = link.read_text().strip().partition(": ")
-        admin = (owner / target).resolve(strict=True)
-        if prefix != "gitdir" or admin.parent != root / ".git/worktrees":
-            return False
-        back = admin / "gitdir"
-        common = admin / "commondir"
-        if any(
-            p.is_symlink() or not p.is_file() or p.stat().st_size > 4096 for p in (back, common)
-        ):
-            return False
-        return (admin / back.read_text().strip()).resolve(strict=True) == link and (
-            admin / common.read_text().strip()
-        ).resolve(strict=True) == root / ".git"
-    except (OSError, ValueError, StopIteration):
-        return False
 
 
 def bound(row: sqlite3.Row, session: Live, root: Path) -> bool:
@@ -76,7 +46,9 @@ def bound(row: sqlite3.Row, session: Live, root: Path) -> bool:
             and row["anchor"]
             and same_uuid(row["anchor"], tab.workspace_id)
         )
-    return row["target"] == tab.target and row["anchor"] == session.title
+    return bool(
+        tab.terminal_id and row["target"] == tab.target and row["anchor"] == tab.terminal_id
+    )
 
 
 def participant(row: sqlite3.Row, sid: str, cwd: Path, state: str, at: float) -> None:
@@ -208,6 +180,7 @@ class Missions:
         mission_id: str | None,
         request_id: str | None,
         deadline: str | None = None,
+        parent_session_id: str | None = None,
     ) -> dict:
         uid, mission, due = self.reserve(project, agent, mission_id, request_id, deadline)
 
@@ -223,7 +196,23 @@ class Missions:
                     get_project(self.backend.roots, project), agent, task, one_shot=True
                 )
             else:
-                result = self.backend.spawn(project, agent, task, bind=bind)
+                family = (
+                    tuple(
+                        row["session"]
+                        for row in self.rows(mission_id)
+                        if row["status"] == "confirmed" and row["session"]
+                    )
+                    if mission_id
+                    else ()
+                )
+                result = self.backend.spawn(
+                    project,
+                    agent,
+                    task,
+                    bind=bind,
+                    parent_session_id=parent_session_id,
+                    mission=family,
+                )
         except (ValueError, OSError, TypeError, KeyError, sqlite3.Error) as exc:
             with database() as db:
                 db.execute("UPDATE launches SET status='failed' WHERE id=?", (uid,))
@@ -446,18 +435,18 @@ class Missions:
                 view = herdr.prompt_view(session)
                 if startup_prompt(view) or visible_prompt(session.agent, view) != "":
                     return "blocked_or_draft"
-                current = herdr.command("agent", "get", r["anchor"])["agent"]
+                current = herdr.command("agent", "get", tab.target)["agent"]
                 if (
                     current.get("pane_id") != tab.target
-                    or current.get("name") != r["anchor"]
+                    or current.get("terminal_id") != tab.terminal_id
                     or herdr.conversation_id(current) != session.uid
                     or current.get("agent_status") != "working"
-                    or current.get("interactive_ready") is not True
+                    or not herdr.interactive(current)
                 ):
                     return "unverified"
                 if time.time() >= until:
                     return "outside_grace"
-                herdr.command("agent", "send-keys", r["anchor"], "esc")
+                herdr.command("agent", "send-keys", tab.target, "esc")
         return "requested"
 
     def check_deadlines(self) -> None:

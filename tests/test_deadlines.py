@@ -48,10 +48,17 @@ class Deadlines(unittest.TestCase):
         worker.inbox = self.inbox
         return worker
 
-    def start(self, project, agent, task, *, bind):
+    def start(self, project, agent, task, *, bind, **placement):
         bind(self.surface, self.anchor)
         assert self.hub.adapter is not None
-        term = Terminal(self.hub.adapter, self.surface, "test", True, workspace_id=self.anchor)
+        term = Terminal(
+            self.hub.adapter,
+            self.surface,
+            "test",
+            True,
+            workspace_id=self.anchor,
+            terminal_id=self.anchor,
+        )
         uid = str(uuid4())
         self.agent = Live("codex", uid, self.root, self.anchor, "working", pid=15, terminal=term)
         self.live[self.agent.id] = self.agent, self.root
@@ -155,12 +162,13 @@ class Deadlines(unittest.TestCase):
         self.assertEqual(self.finish()["interrupts"][r["start_id"]], "outside_grace")
         self.send.assert_not_called()
 
-    def test_herdr_checks_exact_conversation_and_name(self):
+    def test_herdr_checks_exact_conversation_and_terminal(self):
         self.hub.adapter = "herdr"
         self.launch()
         current = {
             "pane_id": self.surface,
-            "name": self.anchor,
+            "name": "changed",
+            "terminal_id": self.anchor,
             "agent_session_id": self.agent.uid,
             "interactive_ready": True,
             "agent_status": "working",
@@ -171,7 +179,7 @@ class Deadlines(unittest.TestCase):
         ):
             self.expire()
             self.tracker.check_deadlines()
-            command.assert_called_with("agent", "send-keys", self.anchor, "esc")
+            command.assert_called_with("agent", "send-keys", self.surface, "esc")
             current["agent_session_id"] = str(uuid4())
             self.assertEqual(
                 self.tracker.request_interrupt(self.tracker.rows()[0], time.time() + 30),

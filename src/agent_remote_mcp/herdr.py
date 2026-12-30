@@ -49,6 +49,15 @@ def conversation_id(row: dict) -> str | None:
     return uuid(row.get("agent_session_id"))
 
 
+def interactive(row: dict) -> bool:
+    # Clearing a launch alias can remove interactive_ready from a live agent.
+    # Keep explicit negative signals authoritative and require a known lifecycle.
+    return row.get("interactive_ready", True) is True and STATES.get(row.get("agent_status")) in (
+        "idle",
+        "working",
+    )
+
+
 def submit(address: str, text: str, *, wait: bool = False) -> dict:
     # Herdr treats a leading dash as an option even after --.
     flags = (
@@ -63,34 +72,45 @@ def spawn(
     task: str,
     extra_args: tuple[str, ...],
     bind: BindTerminal | None = None,
-) -> tuple[str, str] | Startup | None:
-    """Return the new pane and agent name. Only fall back before creating a workspace."""
+    workspace_id: str | None = None,
+) -> tuple[str, str] | Startup:
+    """Bind to the pane and terminal from creation. Never retry a partial launch."""
+    # Herdr requires a temporary alias for agent start, even when using IDs.
+    alias = f"{agent}-{token_hex(8)}"
     try:
-        if not isinstance(command("workspace", "list").get("workspaces"), list):
-            return None
-    except (OSError, ValueError, TypeError):
-        return None
-
-    name = f"{agent}-{token_hex(5)}"
-    try:
-        pane = command(
-            "workspace", "create", "--cwd", str(root), "--label", root.name, "--no-focus"
-        )["root_pane"]
+        where = (
+            ("tab", "create", "--workspace", workspace_id)
+            if workspace_id
+            else ("workspace", "create")
+        )
+        pane = command(*where, "--cwd", str(root), "--no-focus")["root_pane"]
         target_id = pane["pane_id"]
+        terminal_id = pane["terminal_id"]
         if (
             not target_id
+            or not re.fullmatch(r"term_[\w-]+", terminal_id)
             or target_id == os.getenv("HERDR_PANE_ID")
+            or (workspace_id and pane.get("workspace_id") != workspace_id)
             or Path(pane["cwd"]).resolve() != root
         ):
             raise ValueError("Invalid Herdr pane.")
         if bind:
-            bind(target_id, name)
-        address = name
+            bind(target_id, terminal_id)
+
+        def verified(row: dict) -> bool:
+            return (
+                row.get("pane_id") == target_id
+                and row.get("terminal_id") == terminal_id
+                and AGENTS.get(row.get("agent", "").casefold()) == agent
+                and Path(row.get("foreground_cwd") or row["cwd"]).resolve() == root
+            )
+
+        ready = True
         try:
             started = command(
                 "agent",
                 "start",
-                name,
+                alias,
                 "--kind",
                 agent,
                 "--pane",
@@ -101,61 +121,75 @@ def spawn(
                 *extra_args,
             )["agent"]
         except (OSError, ValueError, TypeError, KeyError):
-            # Startup can time out before the name is bound. Only inspect the original pane.
-            address = target_id
+            ready = False
             try:
                 started = command("agent", "get", target_id)["agent"]
             except (OSError, ValueError, TypeError, KeyError):
                 return Startup(target_id, False, None, "not_submitted")
+        if not verified(started):
+            raise ValueError("Unexpected agent or terminal.")
+        ready = ready and started.get("interactive_ready") is True
+        if started.get("name") == alias:
+            original = conversation_id(started)
+            started = command("agent", "get", target_id)["agent"]
+            if not verified(started) or (original and conversation_id(started) != original):
+                raise ValueError("Terminal changed during startup.")
+            if started.get("name") == alias:
+                started = command("agent", "rename", target_id, "--clear")["agent"]
+                if not verified(started) or (original and conversation_id(started) != original):
+                    raise ValueError("Terminal changed during startup.")
         if (
-            started["pane_id"] != target_id
-            or started["terminal_id"] != pane["terminal_id"]
-            or (address == name and started.get("name") != name)
-            or AGENTS.get(started["agent"].casefold()) != agent
-            or Path(started.get("foreground_cwd") or started["cwd"]).resolve() != root
-        ):
-            raise ValueError(
-                "Herdr could not confirm the new agent. Check list_sessions before retrying."
-            )
-        if (
-            address != name
-            or started.get("interactive_ready") is not True
+            not ready
+            or not interactive(started)
             or STATES.get(started.get("agent_status")) != "idle"
         ):
             reason = "local input" if started.get("agent_status") == "blocked" else None
             with suppress(OSError, ValueError):
                 view = run(
-                    "herdr", "agent", "read", address, "--source", "visible", "--lines", "24"
+                    "herdr", "agent", "read", target_id, "--source", "visible", "--lines", "24"
                 )
                 reason = startup_prompt(view) or reason
-            return Startup(address, True, reason, "not_submitted")
+            return Startup(target_id, True, reason, "not_submitted")
 
-        # The unique name follows this agent only. A pane can outlive its occupant.
         try:
-            row = submit(name, task)["agent"]
+            row = submit(target_id, task)["agent"]
         except (OSError, ValueError, TypeError, KeyError):
-            return Startup(name, True, None, "unconfirmed")
+            return Startup(target_id, True, None, "unconfirmed")
         # Codex may report its conversation ID only after the first prompt.
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
+        while True:
+            if not verified(row):
+                return Startup(target_id, True, None, "unconfirmed")
             if row.get("agent_status") in ("working", "done", "blocked") and conversation_id(row):
+                break
+            if time.monotonic() >= deadline:
                 break
             time.sleep(0.2)
             try:
-                row = command("agent", "get", name)["agent"]
+                row = command("agent", "get", target_id)["agent"]
             except (OSError, ValueError, TypeError, KeyError):
                 break
-        return target_id, name
+        return target_id, terminal_id
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise ValueError(
-            "Launch unconfirmed. Check the new Herdr workspace for local prompts "
+            "Launch unconfirmed. Check the new Herdr pane for local prompts "
             "and list sessions before retrying."
         ) from exc
 
 
 def discover() -> list[Live]:
     results = []
-    for row in command("agent", "list")["agents"]:
+    try:
+        snapshot = command("api", "snapshot")["snapshot"]
+    except (KeyError, TypeError, ValueError):
+        snapshot = command("agent", "list")
+    workspaces = {w["workspace_id"]: w.get("label") for w in snapshot.get("workspaces", [])}
+    tabs = {
+        tab["tab_id"]: tab.get("label")
+        for tab in snapshot.get("tabs", [])
+        if tab.get("label") != str(tab.get("number"))
+    }
+    for row in snapshot["agents"]:
         agent = AGENTS.get((row.get("agent") or "").casefold())
         path = row.get("foreground_cwd") or row.get("cwd")
         terminal_id = row.get("terminal_id") or ""
@@ -168,9 +202,11 @@ def discover() -> list[Live]:
         terminal = Terminal(
             "herdr",
             pane,
-            row["workspace_id"],
-            state in ("idle", "working") and row.get("interactive_ready") is True,
+            workspaces.get(row["workspace_id"]) or row["workspace_id"],
+            interactive(row),
             pane == os.environ.get("HERDR_PANE_ID"),
+            workspace_id=row["workspace_id"],
+            terminal_id=terminal_id,
         )
         uid = conversation_id(row) or terminal_id
         pid = None
@@ -191,7 +227,12 @@ def discover() -> list[Live]:
                 agent=agent,
                 uid=uid,
                 cwd=Path(path).resolve(),
-                title=row.get("name") or row.get("title") or pane,
+                title=row.get("name")
+                or tabs.get(row.get("tab_id"))
+                or row.get("terminal_title_stripped")
+                or row.get("terminal_title")
+                or row.get("title")
+                or pane,
                 state=state,
                 pid=pid,
                 terminal=terminal,
@@ -235,6 +276,9 @@ def checked_pane(session: Live) -> str:
     if (
         not current
         or current.agent != session.agent
+        or not current.terminal
+        or not session.terminal
+        or current.terminal.terminal_id != session.terminal.terminal_id
         or (current.id != session.id and not (current.pid and current.pid == session.pid))
     ):
         raise ValueError("Not delivered. The live terminal changed. Refresh list_sessions.")

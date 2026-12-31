@@ -521,7 +521,14 @@ def waiting(session: Live, info: dict) -> bool:
     if dialog(info):
         return True
     if (
-        session.state in ("idle", "unknown")
+        (
+            session.state in ("idle", "unknown")
+            or (
+                session.agent == "agy"
+                and session.state == "working"
+                and info.get("state") == "unknown"
+            )
+        )
         and info.get("lifecycle") != "running"
         and info.get("state") != "draft"
     ):

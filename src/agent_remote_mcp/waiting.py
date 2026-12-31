@@ -19,6 +19,8 @@ from .decisions import Decisions, database
 from .local import run
 from .projects import checkout
 
+ACTIVITY_WINDOW = 120
+
 
 def seconds(value: object) -> float:
     try:
@@ -119,6 +121,21 @@ def evidence(session: Live, root: Path, roots: dict[str, Path]) -> Evidence:
             kind = row.get("type")
             if session.agent == "claude":
                 message = row["message"]
+                # Local commands and injected context are recorded with the user role.
+                content = message.get("content")
+                if row.get("isMeta") or (
+                    kind == "user"
+                    and isinstance(content, str)
+                    and content.lstrip().startswith(
+                        (
+                            "<command-name>",
+                            "<local-command-",
+                            "<system-reminder>",
+                            "<artifact-content-authored-by-others>",
+                        )
+                    )
+                ):
+                    continue
                 if kind == "assistant" and message.get("stop_reason") == "end_turn":
                     return Evidence("idle", at)
                 if kind == "user" or message.get("stop_reason") == "tool_use":
@@ -252,6 +269,29 @@ def helpers(
         yield Live(agent, uid, root, "", state, timestamp(row["seen"]), path, pid), root
 
 
+def terminal_activity(session: Live) -> str | None:
+    """A stale busy flag needs corroboration. This observation never grants input access."""
+    tab = session.terminal
+    if not tab:
+        return None
+    try:
+        view = (cmux if tab.adapter == "cmux" else herdr).screen(session)
+        if choice_visible(view):
+            return None
+        if re.search(r"(?i)\besc (?:to )?(?:interrupt|stop|cancel)\b", view):
+            return "working"
+        if tab.adapter == "cmux":
+            if cmux.idle_prompt(session, view):
+                return "idle"
+        elif visible_prompt(session.agent, view) == "" or (
+            session.agent == "agy" and cmux.agy_prompt_empty(view)
+        ):
+            return "idle"
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
 def classify(
     session: Live, log: Evidence, processes: Processes, reason: dict, *, observer: bool = False
 ) -> tuple[str, str]:
@@ -266,11 +306,13 @@ def classify(
         if processes.rows[pid][1].startswith("T"):
             return "blocked", "agent process suspended"
     latest = seconds(session.updated)
+    recent = max(latest, log.at)
+    stale = bool(recent and time.time() - recent > ACTIVITY_WINDOW)
     if (
         log.state
         and log.at >= latest
         and not session.loaded
-        and not (session.state == "idle" and log.state == "working" and not latest)
+        and not (session.state == "idle" and log.state == "working" and (not latest or stale))
     ):
         state = log.state
     if state == "idle":
@@ -278,10 +320,17 @@ def classify(
     if state in ("failed", "interrupted"):
         return "blocked", state
     if state == "working":
-        if observer and not pid and time.time() - max(latest, log.at) > 120:
-            return "blocked", "helper activity unconfirmed"
         if pid and processes.children(pid) & {"ssh", "sudo"}:
             return "working", "external command running"
+        if stale and not session.loaded:
+            activity = terminal_activity(session)
+            if activity == "idle" and log.state == "idle":
+                return "finished", "turn complete"
+            if activity != "working":
+                return (
+                    "blocked",
+                    "helper activity unconfirmed" if observer else "activity unconfirmed",
+                )
         return "working", "turn in progress"
     return "blocked", "no current activity signal"
 
@@ -319,7 +368,7 @@ def age_waits(roots: dict[str, Path], items: list[dict], checked: set[tuple[str,
 
 
 def draft(session: Live) -> bool:
-    """A placeholder or an ambiguous composer must never become a confirmed draft."""
+    """Check for text blocking a delivery without attributing an automatic nudge to the user."""
     tab = session.terminal
     if not tab:
         return False
@@ -333,8 +382,8 @@ def draft(session: Live) -> bool:
                 return bool(value and not cmux.agy_prompt_empty(view))
             if session.agent == "claude":
                 field = cmux.claude_composer(view)
-                return bool(field and field[0])
-            return bool(value and value != "Ask Codex to do anything")
+                return bool(field and field[0] and field[0] != cmux.NUDGE)
+            return bool(value and value not in ("Ask Codex to do anything", cmux.NUDGE))
         info = cmux.input_state(session)
         if (
             info.get("state") != "draft"
@@ -343,13 +392,14 @@ def draft(session: Live) -> bool:
         ):
             return False
         if session.agent == "codex":
-            return bool(
-                info.get("workspace_id") and composer.read(tab.target, info["workspace_id"])
-            )
+            value = info.get("workspace_id") and composer.read(tab.target, info["workspace_id"])
+            return bool(value and value != cmux.NUDGE)
         if session.agent == "claude":
             field = cmux.claude_composer(run("cmux", "read-screen", "--surface", tab.target))
-            return bool(field and field[0])
-        return bool(info.get("blocks_typing"))
+            return bool(field and field[0] and field[0] != cmux.NUDGE)
+        view = run("cmux", "read-screen", "--surface", tab.target)
+        value = visible_prompt(session.agent, view)
+        return bool(value and value != cmux.NUDGE and not cmux.agy_prompt_empty(view))
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -380,21 +430,21 @@ def roster(rows: dict[tuple[str, str], dict], items: list[dict]) -> dict:
     for item in items:
         key = item["project"], item["session_id"]
         kind = item["kind"]
-        if kind == "decision" and item.get("status") != "open":
-            continue
-        if kind not in {"decision", "permission", "input"}:
+        if not (
+            kind in ("permission", "input")
+            or item.get("blocked_by") == "draft"
+            or (kind == "decision" and item["status"] == "open")
+        ):
             continue
         row = rows.setdefault(
             key, {"project": key[0], "session_id": key[1], "observation_only": True}
         )
         if row.get("observation_only"):
             item["observation_only"] = True
-        if kind == "input" and item["waiting_for"] == "draft":
-            item["next"] = "Preserve the draft. Ask the user to check the terminal."
         if row.get("age_seconds", -1) <= item["age_seconds"]:
             row.update(
                 state="waiting_for_user",
-                reason=item.get("waiting_for") or kind,
+                reason=item.get("blocked_by") or item.get("waiting_for") or kind,
                 age_seconds=item["age_seconds"],
                 since=item["created_at"],
                 needs_local_presence=item.get("needs_local_presence", False),

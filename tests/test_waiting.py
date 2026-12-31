@@ -186,8 +186,9 @@ class WaitingTests(unittest.IsolatedAsyncioTestCase):
             screen.return_value = "Waiting for Touch ID\n› Ask Codex to do anything"
             self.assertFalse(self.scan.snapshot()["items"])
             prompt.return_value = "› private draft"
+            self.assertTrue(waiting.draft(self.live[self.agent.id][0]))
             page = self.scan.snapshot()
-            self.assertEqual(page["items"][0]["waiting_for"], "draft")
+            self.assertFalse(page["items"])
             self.assertNotIn("private draft", json.dumps(page))
 
     def test_draft_hidden_and_faint_placeholder_ignored(self):
@@ -198,13 +199,118 @@ class WaitingTests(unittest.IsolatedAsyncioTestCase):
             "blocks_typing": True,
         }
         with patch.object(composer, "read", return_value="") as read:
-            self.assertFalse(self.scan.snapshot()["items"])
+            self.assertFalse(waiting.draft(self.agent))
             read.return_value = "unsent text"
+            self.assertTrue(waiting.draft(self.agent))
             page = self.scan.snapshot()
-            self.assertEqual(page["items"][0]["waiting_for"], "draft")
+            self.assertFalse(page["items"])
             self.assertNotIn("unsent text", json.dumps(page))
             read.return_value = None
+            self.assertFalse(waiting.draft(self.agent))
+
+    def switch(self, agent, state="idle"):
+        session = replace(
+            self.agent, agent=agent, state=state, updated=timestamp(time.time() - 3600)
+        )
+        self.live.clear()
+        self.live[session.id] = session, self.root
+        return session
+
+    def test_idle_composer_does_not_request_attention_or_send_push(self):
+        self.switch("claude")
+        self.info.return_value = {"agent": True, "state": "draft", "blocks_typing": True}
+        for text in (cmux.NUDGE, "unsent text"):
+            with (
+                self.subTest(text=text),
+                patch.object(waiting, "run", return_value=f"────\n❯ {text}\n────"),
+                patch("time.time", return_value=time.time()) as clock,
+            ):
+                self.scan.check(set())
+                clock.return_value += 90
+                self.scan.check(set())
+                page = self.scan.snapshot()
+                self.assertEqual(page["session_counts"], {"finished": 1})
+                self.assertFalse(page["items"])
+                self.send.assert_not_called()
+                self.assertNotIn(text, json.dumps(page))
+
+    def test_only_a_blocked_delivery_requires_draft_review(self):
+        session = self.switch("claude")
+        self.info.return_value = {"agent": True, "state": "draft", "blocks_typing": True}
+        queued = {
+            "kind": "message",
+            "status": "queued",
+            "project": "sample",
+            "id": "delivery",
+            "session_id": session.id,
+            "created_at": timestamp(),
+            "age_seconds": 1,
+            "waiting_for": "blocked prompt",
+        }
+        with (
+            patch.object(self.scan, "outstanding", return_value=[queued.copy()]) as followups,
+            patch.object(waiting, "run", return_value="────\n❯ unsent text\n────") as view,
+        ):
+            page = self.scan.snapshot()
+            (item,) = page["items"]
+            self.assertEqual(item["blocked_by"], "draft")
+            self.assertTrue(item["needs_local_presence"])
+            self.assertEqual(page["sessions"][0]["reason"], "draft")
+            self.assertNotIn("unsent text", json.dumps(page))
+            followups.return_value = [queued.copy()]
+            view.return_value = f"────\n❯ {cmux.NUDGE}\n────"
+            page = self.scan.snapshot()
+            self.assertNotIn("blocked_by", page["items"][0])
+            self.assertEqual(page["session_counts"], {"finished": 1})
+            followups.return_value = []
+            view.return_value = "────\n❯ unsent text\n────"
             self.assertFalse(self.scan.snapshot()["items"])
+
+    def test_local_commands_and_injected_context_do_not_start_claude_turns(self):
+        self.switch("claude")
+        now = time.time()
+        end = {
+            "type": "assistant",
+            "message": {"stop_reason": "end_turn"},
+            "timestamp": timestamp(now - 4000),
+        }
+        for extra in (
+            {"isMeta": True},
+            {"message": {"content": "<command-name>/help</command-name>"}},
+            {"message": {"content": "<local-command-stdout>Done</local-command-stdout>"}},
+        ):
+            local = {
+                "type": "user",
+                "message": {"content": "note"},
+                "timestamp": timestamp(now - 1),
+                **extra,
+            }
+            with patch.object(waiting, "events", return_value=[local, end]):
+                self.assertEqual(self.scan.snapshot()["session_counts"], {"finished": 1})
+
+    def test_stale_transcript_cannot_revive_idle_session(self):
+        self.switch("claude")
+        with patch.object(
+            waiting, "evidence", return_value=waiting.Evidence("working", time.time() - 1800)
+        ) as evidence:
+            self.assertEqual(self.scan.snapshot()["session_counts"], {"finished": 1})
+            evidence.return_value = waiting.Evidence("working", time.time() - 2)
+            self.assertEqual(self.scan.snapshot()["session_counts"], {"working": 1})
+
+    def test_old_busy_flag_requires_current_evidence(self):
+        self.switch("agy", "working")
+        self.info.return_value = {"state": "unknown", "agent": True, "lifecycle": "unknown"}
+        self.screen.return_value = "> Plan mode: example (shift+tab to cycle)"
+        with patch.object(
+            waiting, "evidence", return_value=waiting.Evidence("idle", time.time() - 3630)
+        ):
+            self.assertEqual(self.scan.snapshot()["session_counts"], {"finished": 1})
+            self.screen.return_value = "Esc to interrupt\n> "
+            self.assertEqual(self.scan.snapshot()["session_counts"], {"working": 1})
+            self.screen.return_value = MENU
+            self.assertEqual(self.scan.snapshot()["session_counts"], {"waiting_for_user": 1})
+            self.screen.side_effect = ValueError("Unavailable")
+            self.assertEqual(self.scan.snapshot()["session_counts"], {"blocked": 1})
 
     def test_process_wait_is_scoped_and_ssh_alone_is_not_touch_id(self):
         self.live[self.agent.id] = replace(self.agent, state="working"), self.root

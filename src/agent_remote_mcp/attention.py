@@ -576,12 +576,6 @@ class Attention:
             try:
                 status = describe(session, root) if session.terminal else session.summary(root)
                 reason: dict = blocker(session, status)
-                if not reason and status["state"] != "working" and waiting.draft(session):
-                    reason = {
-                        "waiting_for": "draft",
-                        "needs_local_presence": True,
-                        "source": "terminal",
-                    }
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 return "unknown", {}, log, False
             return status["state"], reason, log, True
@@ -683,7 +677,6 @@ class Attention:
         waiting.age_waits(
             self.backend.roots, items, {(str(self.backend.roots[p]), sid) for p, sid in rows}
         )
-        overview = waiting.roster(rows, items)
         titles = {}
         if (alerts and alerts.config.failure_alerts) or (sent is not None and self.inbox.wake):
             titles = {(str(root), session.id): session.title for session, root in live.values()}
@@ -718,12 +711,23 @@ class Attention:
             entry = live.get(item["session_id"])
             if entry and entry[1].name == item["project"] and item["kind"] != "permission":
                 item["title"] = entry[0].title[:100]
-                if (
-                    item["kind"] == "message"
-                    and item["status"] == "queued"
-                    and entry[0].state == "working"
-                ):
+                key = item["project"], item["session_id"]
+                queued = item["kind"] == "message" and item["status"] == "queued"
+                if queued and rows[key]["state"] == "working":
                     item["overdue"] = False
+                # Unsent text alone is not a request. Keep the delivery and blocker together.
+                if (
+                    (queued or item.get("next") == "resume_decision")
+                    and key not in pending
+                    and not observed.get(key)
+                    and entry[0].state == "idle"
+                    and waiting.draft(entry[0])
+                ):
+                    item.update(
+                        blocked_by="draft",
+                        needs_local_presence=True,
+                        next="Preserve the draft. Check the terminal before retrying.",
+                    )
             if (
                 entry
                 and entry[1].name == item["project"]
@@ -760,7 +764,7 @@ class Attention:
             "count": len(items),
             "warnings": warnings,
             "recent_attention": recent,
-            **overview,
+            **waiting.roster(rows, items),
             "event_cursor": cursor,
         }
 
@@ -784,8 +788,7 @@ class Attention:
                     not alerts.config.notify_on_input
                     or item.get("observation_only")
                     or item.get("source") in ("process", "transcript")
-                    or item["waiting_for"]
-                    in ("draft", "Touch ID", "security key", "local authentication")
+                    or item["waiting_for"] in ("Touch ID", "security key", "local authentication")
                 ):
                     key = (root, "input:" + item["session_id"] + ":" + item["created_at"])
                     blocked.add(key)

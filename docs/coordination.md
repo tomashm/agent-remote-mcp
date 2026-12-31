@@ -30,12 +30,13 @@ The coordinator is off by default. Control clients always have the same three to
 | `active` | Check `chief_today` for a digest. Ask `ask_chief` for advice or read `chief_log`. |
 | `unavailable` | Check receipts and outstanding items directly before taking over. Check the private configuration, history and CLI sign-in. |
 
-The coordinator records status changes, watches new work and flags blockers for review. By default it only records and advises. A separate [private rule file](#delegated-answers) lets it answer routine inbox questions. It cannot send orders, operate a terminal, sign in, pay, delete anything or grant local approvals. Treat model advice and event text as untrusted.
+The coordinator records status changes, watches new work and flags blockers for review. By default it only records and advises. A separate [private rule file](#delegated-answers) lets it answer routine inbox questions. [Automatic follow-up](#automatic-follow-up) can also help agents collect missed messages. The model cannot issue commands, sign in, pay or grant local approvals. Treat model advice and event text as untrusted.
 
 To enable it, create `~/.config/agent-remote-mcp/chief.toml` outside your projects with permissions `600`. Restart the control server after changing the file.
 
 ```toml
 enabled = true
+proactive = false
 agent = "claude"
 model = "sonnet"
 effort = "high"
@@ -57,6 +58,16 @@ Routine completions, new messages and delivery receipts cost no model calls. A p
 Ask “What needed review today?” The tool `chief_log(day, project, offset)` defaults to today in server local time and all configured projects. It returns totals, up to three recent highlights and 25 records per page, newest first. With reply summaries enabled the digest includes the twelve most frequent topic combinations and twelve recent session summaries. Each entry identifies the session, event, decision, reason and action. Batch advice appears on the last entry that needed review. For another day use `YYYY-MM-DD`. The optional `ask_chief(question, project)` sends today's digest and latest 25 records to the chosen model on demand.
 
 The private log shares `decisions.sqlite3` and the [attention history settings](notifications.md#find-the-source-of-an-alert). Retention defaults to seven days. Setting `retention_days = 0` disables coordination. With `include_summary = false`, the worker keeps only structured records and skips automatic model calls. Turning the coordinator off leaves unexpired records readable.
+
+## Automatic follow-up
+
+Set `proactive = true` in `chief.toml` and restart the control server. The background monitor checks active projects outside `private_projects`. It runs even without a phone notifier. Asking for a briefing never sends a reminder.
+
+- If a cmux message is still queued, the monitor checks the original sender and recipient before [waking the agent](notifications.md#automatic-updates). It never repeats the task.
+- If an answer has gone uncollected for a minute, the local HTTP server can remind the original idle cmux agent once in the first day. The reminder gives the pickup command without the answer or token. It skips local decisions, drafts, blocked prompts and answers already retrieved.
+- The monitor clears stale attention markers after observing the blocker is gone. Decisions need an acknowledgement and launches need a confirmed submission. A missing session proves neither.
+
+Set `auto_wake = false` in the notification settings to stop both types of reminder. The monitor gives a reminder one minute for pickup before escalating a missing receipt. Unresolved items stay visible in `what_needs_me`. The five latest actions and reasons appear under `chief_today.follow_ups`. Check `chief_log` for the day's attempts and separate delivery receipts.
 
 ## Delegated answers
 

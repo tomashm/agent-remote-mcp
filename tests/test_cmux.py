@@ -431,6 +431,7 @@ class AgentTests(unittest.TestCase):
             if method == "workspace.create":
                 return {"surface_id": SURFACE, "workspace_id": WORKSPACE}
             self.assertEqual(method, "surface.input_state")
+            self.assertEqual(params["surface_id"], SURFACE)
             return INPUT
 
         with (
@@ -650,6 +651,18 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(run.call_args_list[2].args[-1], alert)
             self.assertEqual(run.call_args_list[0].kwargs["stdin"], "Work on the report")
             run.assert_called_with("cmux", "send-key", "--surface", SURFACE, "enter")
+
+    def test_idle_only_wake_stops_if_the_terminal_reports_work_before_paste(self):
+        session = replace(self.session, pid=42, state="idle")
+        with (
+            patch.object(cmux, "discover", return_value=[session]),
+            patch.object(cmux, "foreground_pid", return_value=42),
+            patch.object(cmux, "input_state", return_value={**INPUT, "lifecycle": "running"}),
+            patch.object(cmux, "run") as run,
+        ):
+            with self.assertRaises(ValueError):
+                cmux.wake(session, UID, idle_only=True)
+            run.assert_not_called()
 
     def test_queued_wake_never_submits_a_draft_dialog_partial_or_changed_target(self):
         session = replace(self.session, pid=42, state="idle")

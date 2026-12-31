@@ -12,6 +12,7 @@ from test_direct import install_stubs
 
 from agent_remote_mcp import cmux, herdr
 from agent_remote_mcp.backend import DeliveryUnconfirmed, Live, Startup, Terminal
+from agent_remote_mcp.chief import Chief, Settings
 from agent_remote_mcp.decisions import Decisions, database
 from agent_remote_mcp.notifications import Command, Config, Notifications
 from agent_remote_mcp.server import build_server
@@ -83,6 +84,167 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
         alerts = Notifications(self.hub, config)
         self.server = build_server(self.hub, notifications=alerts, decision_cli=CLI)
         return alerts
+
+    def coordinator(self, alerts=None, **settings):
+        chief = Chief(Settings(enabled=True, proactive=True, **settings))
+        self.server = build_server(self.hub, chief=chief, decision_cli=CLI, notifications=alerts)
+        self.enterContext(patch.object(chief, "mode", return_value="active"))
+        self.enterContext(patch.object(cmux, "foreground", return_value=True))
+        return chief
+
+    def overdue_answer(self, local=False):
+        inbox = Decisions(self.hub, None)
+        ticket = inbox.request(self.sid, "Which output?", [], None, local, None)
+        inbox.answer(ticket["id"], "Private answer")
+        with database() as db:
+            db.execute("UPDATE decisions SET answered=answered-70 WHERE id=?", (ticket["id"],))
+        return ticket
+
+    async def test_chief_reminds_once_across_servers_then_escalates_missing_receipt(self):
+        alerts = self.enable_alerts()
+        chief = self.coordinator(alerts)
+        ticket = self.overdue_answer()
+        self.sent.return_value = {"delivery": "read", "session_id": self.sid}
+        with patch.object(alerts, "notify_user") as notify:
+            self.assertEqual((await self.call("what_needs_me"))["count"], 1)
+            self.sent.assert_not_called()
+            chief.attention.check(set())
+            other = self.coordinator(alerts)
+            self.live[self.sid] = (replace(self.agent, state="working"), self.root)
+            other.attention.check(set())
+            notify.assert_not_called()
+            self.live[self.sid] = (self.agent, self.root)
+            with database() as db:
+                db.execute("UPDATE attention_alerts SET sent=sent-61")
+            other.attention.check(set())
+            chief.attention.check(set())
+            notify.assert_called_once()
+        self.sent.assert_called_once()
+        target, text = self.sent.call_args.args
+        self.assertEqual(target, self.agent)
+        self.assertTrue(self.sent.call_args.kwargs["idle_only"])
+        self.assertIn(f"{CLI} --resume {ticket['id']} --session-id {self.sid}", text)
+        self.assertNotIn(ticket["token"], text)
+        self.assertNotIn("Private answer", text)
+        chief.claim()
+        voice = (await self.call("what_needs_me"))["chief_today"]
+        self.assertEqual(voice["counts"]["follow_up"], 1)
+        (action,) = voice["follow_ups"]
+        self.assertEqual(action["session_id"], self.sid)
+        self.assertIn("idle", action["reason"])
+        self.assertIn("pickup", action["action"])
+        self.assertNotIn(ticket["token"], json.dumps(await self.call("chief_log")))
+
+    async def test_chief_skips_unsafe_or_already_collected_answers(self):
+        ticket = self.overdue_answer()
+        self.overdue_answer(local=True)
+        self.coordinator(private_projects=("example",)).attention.snapshot(set())
+        chief = self.coordinator()
+        for info in (
+            {"state": "draft", "blocks_typing": True},
+            {"state": "dialog"},
+            {"state": "empty", "lifecycle": "running"},
+        ):
+            with patch.object(cmux, "input_state", return_value={"agent": True, **info}):
+                chief.attention.snapshot(set())
+        with patch.object(chief.inbox, "pending", return_value={("example", self.sid)}):
+            chief.attention.snapshot(set())
+        chief.inbox.pickup(ticket["id"], ticket["token"], False)
+        with database() as db:
+            db.execute("UPDATE decisions SET delivered=delivered-70")
+        chief.attention.snapshot(set())
+        self.sent.assert_not_called()
+        self.assertFalse([r for r in chief.claim() if r["kind"] == "chief_resume"])
+
+    async def test_chief_rechecks_original_process_and_escalates_change(self):
+        self.overdue_answer()
+        alerts = self.enable_alerts()
+        chief = self.coordinator(alerts)
+        with (
+            patch.object(
+                self.hub, "resolve", return_value=(replace(self.agent, pid=34), self.root)
+            ),
+            patch.object(alerts, "notify_user") as notify,
+        ):
+            chief.attention.check(set())
+            notify.assert_called_once()
+        self.sent.assert_not_called()
+
+    async def test_chief_wakes_verified_queue_even_without_notifications(self):
+        await self.call("send_message", session_id=self.sid, text="Original work")
+        with database() as db:
+            db.execute("UPDATE followups SET created=created-20")
+        chief = self.coordinator()
+        with patch.object(self.hub, "retry_wake", return_value={"delivery": "read"}) as wake:
+            self.original["sender_surface_id"] = "different"
+            chief.attention.snapshot(set())
+            self.original["sender_surface_id"] = "source"
+            await self.call("what_needs_me")
+            wake.assert_not_called()
+            self.assertEqual(chief.attention.snapshot(set())["count"], 0)
+            wake.assert_called_once_with(self.sid, self.root, "surface", self.ticket)
+        self.sent.assert_called_once()
+        chief.claim()
+        log = await self.call("chief_log")
+        self.assertEqual([r["kind"] for r in log["entries"]], ["read", "chief_wake"])
+
+    async def test_chief_clears_only_verified_stale_attention(self):
+        chief = self.coordinator()
+        key = ("example", self.sid)
+        chief.inbox.recent({key: "Agent input"})
+        self.live[self.sid] = (replace(self.agent, state="unknown", terminal=None), self.root)
+        chief.attention.snapshot(set())
+        self.assertEqual(chief.inbox.recent({})[key]["kind"], "input")
+        self.live[self.sid] = (self.agent, self.root)
+        chief.attention.snapshot(set())
+        self.assertEqual(chief.inbox.recent({})[key]["kind"], "chief_clear")
+        ticket = self.overdue_answer()
+        chief.inbox.pickup(ticket["id"], ticket["token"], False)
+        chief.attention.snapshot(set())
+        self.assertEqual(chief.inbox.recent({})[key]["kind"], "decision")
+        chief.inbox.pickup(ticket["id"], ticket["token"], True)
+        chief.attention.snapshot(set())
+        chief.attention.snapshot(set())
+        self.assertEqual(chief.inbox.recent({})[key]["kind"], "chief_clear")
+        self.assertEqual(len([r for r in chief.claim() if r["kind"] == "chief_clear"]), 2)
+        self.sent.assert_not_called()
+
+    async def test_chief_needs_submission_before_clearing_launch_and_respects_deadline(self):
+        chief = self.coordinator()
+        with database() as db:
+            db.execute(
+                """INSERT INTO launches(id,mission,root,agent,created,session,status)
+                VALUES('start','job',?,'codex',1,?,'confirmed')""",
+                (str(self.root), self.sid),
+            )
+            db.execute(
+                """INSERT INTO followups(id,root,created,status)
+                VALUES('start',?,1,'unconfirmed')""",
+                (str(self.root),),
+            )
+            db.execute("INSERT INTO deadlines(mission,due) VALUES('job',1)")
+        (item,) = chief.attention.snapshot(set())["items"]
+        self.assertEqual(item["kind"], "launch")
+        with database() as db:
+            db.execute("UPDATE launches SET submitted='submitted'")
+        self.assertFalse(chief.attention.snapshot(set())["items"])
+        self.assertEqual(len([r for r in chief.claim() if r["kind"] == "chief_clear"]), 1)
+        self.overdue_answer()
+        chief.attention.snapshot(set())
+        self.sent.assert_not_called()
+
+    async def test_proactive_wake_can_be_disabled_for_both_kinds_of_reminder(self):
+        alerts = self.enable_alerts()
+        alerts.config.auto_wake = False
+        chief = self.coordinator(alerts)
+        await self.call("send_message", session_id=self.sid, text="Original task")
+        with database() as db:
+            db.execute("UPDATE followups SET created=created-20")
+        self.overdue_answer()
+        with patch.object(self.hub, "retry_wake") as wake:
+            self.assertEqual(chief.attention.snapshot(set())["count"], 2)
+            wake.assert_not_called()
+        self.sent.assert_called_once()
 
     async def test_notification_history_is_scoped_persistent_and_independent_of_open_items(self):
         self.enable_alerts()
@@ -219,7 +381,7 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
             self.mail.side_effect = [[self.original]] * 3 + [[{**self.original, "state": "read"}]]
             with patch.object(cmux.time, "sleep"):
                 result = await self.call("follow_up", id=row["id"], action="wake")
-            wake.assert_called_once_with(self.agent, self.ticket)
+            wake.assert_called_once_with(self.agent, self.ticket, idle_only=True)
             self.assertEqual(result["delivery"], "read")
             self.sent.assert_called_once()
             self.assertEqual((await self.call("what_needs_me"))["count"], 0)

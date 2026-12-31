@@ -5,6 +5,7 @@ import re
 import secrets
 import sqlite3
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,7 @@ class Attention:
         self.inbox = inbox
         self.backend = inbox.backend
         self.decision_cli = decision_cli
+        self.proactive: Callable[[], set[str]] | None = None
         self.blocked: set[tuple[str, str]] = set()
         self.screen_helpers: tuple[str, ...] = ()
         self.idle_checks: dict[tuple[Path, str], tuple[str | None, float]] = {}
@@ -175,14 +177,16 @@ class Attention:
             self.inbox.message_event(root.name, sid)
         return result
 
-    def send(self, sid: str, text: str, *, idle_in: Path | None = None) -> dict:
+    def send(
+        self, sid: str, text: str, *, idle_in: Path | None = None, expected: Live | None = None
+    ) -> dict:
         if any(session == sid for _, session in self.inbox.feed.current()):
             raise NotIdle("A permission request must be reviewed locally.")
         if any(session == sid for _, session in self.inbox.pending()):
             raise NotIdle(
                 "This agent is waiting for a decision. Use list_decisions and answer_decision."
             )
-        result = self.backend.send(sid, text, idle_in=idle_in)
+        result = self.backend.send(sid, text, idle_in=idle_in, expected=expected)
         started = result.pop("_started", None)
         if started and (error := self.started(started).get("tracking_error")):
             result["tracking_error"] = error
@@ -339,7 +343,7 @@ class Attention:
         ).strip()
         return result
 
-    def follow_up(self, uid: str, action: str) -> dict:
+    def follow_up(self, uid: str, action: str, *, requester: Live | None = None) -> dict:
         if action == "resume_decision":
             item = self.inbox.status(uid)
             sid = item["session_id"]
@@ -347,6 +351,7 @@ class Attention:
                 not self.decision_cli
                 or item["status"] != "failed"
                 or item["needs_local_presence"]
+                or (requester and item["delivered_at"] is not None)
                 or not re.fullmatch(r"[\w/.-]+", sid)
             ):
                 raise ValueError(
@@ -362,6 +367,7 @@ class Attention:
                 f"Collect your pending decision with {self.decision_cli} --resume {uid} "
                 f"--session-id {sid}. Do not ask again. {note}",
                 idle_in=self.backend.roots[item["project"]],
+                expected=requester,
             )
         with database() as db:
             row = db.execute("SELECT * FROM followups WHERE id=?", (uid,)).fetchone()
@@ -387,7 +393,33 @@ class Attention:
                     self.inbox, db, row["root"], row["session"], row["original"], status
                 )
 
-    def outstanding(self, live: dict[str, tuple[Live, Path]], *, recover: bool) -> list[dict]:
+    def remind(self, item: dict, session: Live, root: Path) -> None:
+        """An idle requester may have lost its local wait. Never repeat an answer."""
+        tab = session.terminal
+        if (
+            not tab
+            or tab.adapter != "cmux"
+            or tab.own
+            or tab.recovered
+            or session.loaded
+            or session.state != "idle"
+            or item["delivered_at"] is not None
+            or session.id != item["session_id"]
+            or root != self.backend.roots.get(item["project"])
+            or cmux.wake_blocker(session)
+            or (root.name, session.id) in self.inbox.pending()
+        ):
+            return
+        if monitor.reserve_wake(
+            item["id"], str(root), session.id, tab.target, chief=self.inbox, resume=True
+        ):
+            result = self.follow_up(item["id"], "resume_decision", requester=session)
+            if result["delivery"] not in ("queued", "read", "delivered"):
+                item["next"] = "Verify pickup before retrying"
+
+    def outstanding(
+        self, live: dict[str, tuple[Live, Path]], *, recover: bool, proactive: set[str]
+    ) -> list[dict]:
         with database() as db:
             rows = db.execute("SELECT * FROM followups ORDER BY created").fetchall()
         items = []
@@ -419,7 +451,14 @@ class Attention:
                                 reason = cmux.wake_blocker(session)
                                 if not reason and (project, sid) in self.inbox.pending():
                                     reason = "Answer the pending decision first."
-                                if not reason and recover and monitor.reserve_wake(row):
+                                chief = self.inbox if row["root"] in proactive else None
+                                if (
+                                    not reason
+                                    and (recover or (chief and session.state == "idle"))
+                                    and monitor.reserve_wake(
+                                        row["id"], row["root"], sid, row["target"], chief=chief
+                                    )
+                                ):
                                     result = self.follow_up(row["id"], "wake")
                                     status = result["delivery"]
                                     reason = result.get("delivery_note")
@@ -454,7 +493,10 @@ class Attention:
 
     def snapshot(self, sent: set[str] | None = None) -> dict[str, Any]:
         # Only the local monitor may wake an agent. A voice briefing never types.
+        started = time.time()
         alerts = self.inbox.notifications if sent is not None else None
+        proactive = self.proactive() if sent is not None and self.proactive else set()
+        auto_wake = not alerts or (alerts.config.auto_wake and not alerts.stopped.is_set())
         cursor = self.inbox.events(None)["cursor"]
         live, warnings = self.backend.external()
         questions = self.inbox.listing(False, 0, -1)["decisions"]
@@ -477,6 +519,7 @@ class Attention:
             items.append(item)
         pending = {(q["project"], q["session_id"]) for q in questions if q["status"] == "open"}
         pending.update(permissions)
+        pickups = {item["session_id"] for item in items if item.get("next") == "resume_decision"}
         observed = {}
         states = {}
         now = time.monotonic()
@@ -488,7 +531,13 @@ class Attention:
             # Revisit unchanged idle terminals on the slower screen scan. Busy,
             # newly idle and previously blocked agents always get a fresh check.
             key = (root, session.id)
-            if alerts and session.updated and session.state == "idle" and key in self.idle_checks:
+            if (
+                alerts
+                and session.updated
+                and session.state == "idle"
+                and key in self.idle_checks
+                and session.id not in pickups
+            ):
                 updated, checked = self.idle_checks[key]
                 if updated == session.updated and now - checked < 30:
                     idle_checks[key] = (updated, checked)
@@ -521,12 +570,26 @@ class Attention:
             monitor.observe(self.inbox, states, sent or set())
         if alerts:
             monitor.flush(self.inbox, titles)
+        if proactive:
+            monitor.reconcile(self.inbox, proactive, states, started)
         items.extend(
             self.outstanding(
                 live,
-                recover=bool(alerts and alerts.config.auto_wake and not alerts.stopped.is_set()),
+                recover=bool(alerts and auto_wake and not self.proactive),
+                proactive=proactive if auto_wake else set(),
             )
         )
+        if proactive and auto_wake:
+            for item in items:
+                if item.get("next") != "resume_decision":
+                    continue
+                session, root = live[item["session_id"]]
+                if str(root) in proactive and states.get((str(root), session.id)) == "idle":
+                    try:
+                        self.remind(item, session, root)
+                    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                        item["next"] = "Verify pickup before retrying"
+        recovering = monitor.recent_wakes() if proactive and auto_wake else set()
         for item in items:
             entry = live.get(item["session_id"])
             if entry and entry[1].name == item["project"] and item["kind"] != "permission":
@@ -538,8 +601,18 @@ class Attention:
                 ):
                     item["overdue"] = False
             if (
+                entry
+                and entry[1].name == item["project"]
+                and str(entry[1]) in proactive
+                and (str(entry[1]), item.get("id")) in recovering
+                and item.get("next") != "Verify pickup before retrying"
+                and (item.get("failure") == "No pickup" or item.get("status") == "queued")
+            ):
+                item["recovering"] = True
+            if (
                 sent is not None
                 and self.inbox.wake
+                and not item.get("recovering")
                 and (item.get("overdue") or item.get("status") == "failed")
             ):
                 monitor.overdue(self.inbox, item)
@@ -570,6 +643,8 @@ class Attention:
         due = set()
         candidates = {}
         for item in snapshot["items"]:
+            if item.get("recovering"):
+                continue
             root = str(self.backend.roots[item["project"]])
             if item["kind"] == "input":
                 if not alerts.config.notify_on_input:

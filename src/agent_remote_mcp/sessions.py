@@ -301,7 +301,14 @@ class Sessions:
                 result["recovery"]["attempts"].insert(0, "native replies unavailable")
         return result
 
-    def send(self, session_id: str, text: str, *, idle_in: Path | None = None) -> dict:
+    def send(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        idle_in: Path | None = None,
+        expected: Live | None = None,
+    ) -> dict:
         if idle_in and (self.direct.owns(session_id) or text.startswith("/")):
             raise ValueError("Expected an idle external agent.")
         # Match a CLI command token, leaving paths like /src/main.py as ordinary text.
@@ -314,6 +321,8 @@ class Sessions:
             return self.direct.send(session_id, text)
         session, root = self.resolve(session_id)
         if idle_in:
+            if expected and session != expected:
+                raise NotIdle("The original recipient changed before delivery.")
             if root != idle_in:
                 raise ValueError("The selected agent must be in the same project.")
             status = describe(session, root)
@@ -372,7 +381,7 @@ class Sessions:
             ):
                 raise ValueError("Cannot verify the original recipient. No input sent.")
             # confirm checks the return address and only wakes a still-queued message.
-            return cmux.confirm(session, original)
+            return cmux.confirm(session, original, idle_only=True)
 
     def _slash_command(self, session_id: str, text: str) -> dict:
         if self.direct.owns(session_id):

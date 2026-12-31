@@ -128,13 +128,13 @@ def spawn(
             time.sleep(0.4)
         else:
             # A startup prompt may appear before the first session hook.
-            return startup(workspace, agent, root, not payload.exists())
+            return startup(workspace, agent, not payload.exists())
     if row.agent != agent or (row.cwd != root and launch_root(row, roots) != root):
         raise ValueError("Unexpected agent or project. Check cmux before retrying.")
     return replace(row, cwd=root)
 
 
-def startup(workspace: dict, agent: Agent, root: Path, launched: bool) -> Startup:
+def startup(workspace: dict, agent: Agent, launched: bool) -> Startup:
     surface = workspace["surface_id"]
     name = workspace.get("workspace_id") or surface
     reason = None
@@ -931,6 +931,8 @@ def wake_blocker(session: Live) -> str | None:
                 return "Cannot verify the idle prompt."
         elif not info.get("agent") or not foreground(session):
             return "Cannot verify the foreground agent."
+        if info.get("lifecycle") == "running":
+            return "The terminal reports work in progress."
         if dialog(info) or waiting(session, info):
             return "A terminal selection needs attention."
         if info.get("blocks_typing") or not prompt_empty(session, info):
@@ -940,7 +942,7 @@ def wake_blocker(session: Live) -> str | None:
     return None
 
 
-def wake(session: Live, message_id: str) -> str:
+def wake(session: Live, message_id: str, *, idle_only: bool = False) -> str:
     """Submit a wake-up only on the same idle agent. Never paste the message twice."""
     surface = target(session)
     nudge = NUDGE
@@ -963,7 +965,11 @@ def wake(session: Live, message_id: str) -> str:
         if current.state == "unknown":
             if session.state != "unknown" or not verified_composer(current, info):
                 raise ValueError("Cannot verify the idle prompt.")
-        elif not info.get("agent") or dialog(info):
+        elif (
+            not info.get("agent")
+            or dialog(info)
+            or (idle_only and info.get("lifecycle") == "running")
+        ):
             raise ValueError("The terminal is blocked.")
         return info
 
@@ -1002,7 +1008,7 @@ def wake(session: Live, message_id: str) -> str:
     return "Wake-up sent. Pickup is still pending."
 
 
-def confirm(session: Live, message_id: str) -> dict:
+def confirm(session: Live, message_id: str, *, idle_only: bool = False) -> dict:
     receipt = {"session_id": session.id, "message_id": message_id[:8]}
     reason = "The agent has not picked up the message."
     for attempt in range(8):
@@ -1026,7 +1032,7 @@ def confirm(session: Live, message_id: str) -> dict:
             }
         if attempt == 2 and session.pid:
             try:
-                reason = wake(session, message_id) or reason
+                reason = wake(session, message_id, idle_only=idle_only) or reason
             except (OSError, ValueError, KeyError, TypeError):
                 reason = (
                     "The agent is working. Waiting for its next inbox check."
@@ -1056,7 +1062,10 @@ def message(session: Live, text: str, *, idle_only: bool = False) -> dict:
             raise NotIdle("The agent is no longer idle.")
     info = input_state(session)
     if idle_only and (
-        info.get("blocks_typing") or waiting(session, info) or not prompt_empty(session, info)
+        info.get("lifecycle") == "running"
+        or info.get("blocks_typing")
+        or waiting(session, info)
+        or not prompt_empty(session, info)
     ):
         raise NotIdle("Cannot verify an empty idle prompt.")
     if not confirmed_agent(session, info) or waiting(session, info):
@@ -1098,7 +1107,7 @@ def message(session: Live, text: str, *, idle_only: bool = False) -> dict:
         raise DeliveryUnconfirmed(
             "Delivery unconfirmed. Check the session before sending again."
         ) from exc
-    return {**confirm(session, message_id), "_original": message_id}
+    return {**confirm(session, message_id, idle_only=idle_only), "_original": message_id}
 
 
 def reply_time(created: object) -> str | None:

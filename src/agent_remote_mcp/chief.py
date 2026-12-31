@@ -23,6 +23,7 @@ from .projects import get_project
 
 class Settings(BaseModel, extra="forbid"):
     enabled: StrictBool = False
+    proactive: StrictBool = False
     agent: Literal["claude", "codex"] = "claude"
     model: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/+\[\]-]{0,199}$")
     effort: Literal["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] | None = None
@@ -109,6 +110,13 @@ POLICY = (
 )
 
 
+FOLLOW_UPS = {
+    "chief_resume": ("Answer not collected by idle agent", "Attempted a pickup reminder"),
+    "chief_wake": ("Verified message still queued", "Attempted an inbox wake-up without resending"),
+    "chief_clear": ("Blocker no longer present", "Cleared the stale attention status"),
+}
+
+
 def inbox_answer(row: sqlite3.Row) -> dict:
     return {
         "decision_id": row["id"],
@@ -162,6 +170,8 @@ class Chief:
                     [(str(root),) for root in self.backend.roots.values()],
                 )
             self.inbox.wake = self.wake
+            if self.settings.proactive:
+                self.attention.proactive = self.recovery_roots
             if self.inbox.history.include_summary:
                 self.inbox.consult = self.decide
         except (OSError, ValueError, sqlite3.Error):
@@ -197,6 +207,11 @@ class Chief:
             for p in self.backend.roots.values()
             if p.name not in self.settings.private_projects and p.is_dir() and p.resolve() == p
         ]
+
+    def recovery_roots(self) -> set[str]:
+        if self.mode() != "active" or self.stopped.is_set():
+            return set()
+        return set(self.roots())
 
     def decide(self, uid: str) -> bool:
         """Only the server receiving a new request can answer it. Never replay old questions."""
@@ -306,6 +321,21 @@ class Chief:
                     (*args, offset),
                 )
                 digest: dict = {"counts": totals}
+                if "follow_up" in totals:
+                    digest["follow_ups"] = [
+                        {
+                            "project": Path(row["root"]).name,
+                            "session_id": row["session"],
+                            "at": timestamp(row["created"]),
+                            "reason": row["reason"],
+                            "action": row["action"],
+                        }
+                        for row in db.execute(
+                            f"""SELECT * FROM chief_log WHERE {where}
+                            AND decision='follow_up' ORDER BY seq DESC LIMIT 5""",
+                            args,
+                        )
+                    ]
                 if show_answers and "answered" in totals:
                     digest["answers"] = [
                         {
@@ -413,7 +443,10 @@ class Chief:
                 if kind == "chief_answer":
                     # The answer and its log entry were committed together.
                     continue
-                if kind in (
+                if kind in FOLLOW_UPS:
+                    decision = "follow_up"
+                    reason, action = FOLLOW_UPS[kind]
+                elif kind in (
                     "completed",
                     "read",
                     "delivered",

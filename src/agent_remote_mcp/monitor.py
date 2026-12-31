@@ -4,7 +4,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .decisions import Decisions, database
+from .decisions import ACK_TIMEOUT, Decisions, database
 from .notifications import batch_message, subject
 
 
@@ -67,33 +67,124 @@ def overdue(inbox: Decisions, item: dict) -> None:
             )
 
 
-def reserve_wake(row: sqlite3.Row) -> bool:
-    """One nudge per terminal at a time. Keep the retry budget across restarts."""
+def reconcile(
+    inbox: Decisions, roots: set[str], states: dict[tuple[str, str], str], started: float
+) -> None:
+    """Resolve stale reminders only from a fresh, positive observation or a receipt."""
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        launches = db.execute(
+            """SELECT l.id,l.root,l.session FROM followups f JOIN launches l USING(id,root)
+            WHERE f.session IS NULL AND f.created<? AND l.status='confirmed'
+            AND l.submitted='submitted' AND l.session IS NOT NULL""",
+            (started,),
+        ).fetchall()
+        for launch in launches:
+            key = launch["root"], launch["session"]
+            if key[0] in roots and states.get(key) in ("idle", "working"):
+                db.execute("DELETE FROM followups WHERE id=?", (launch["id"],))
+                inbox.event(db, *key, "chief_clear", "Launch confirmed")
+        rows = db.execute(
+            """SELECT root,session,kind,created FROM last_attention
+            WHERE kind IN ('input','decision','delivery') AND created<?""",
+            (started,),
+        ).fetchall()
+        for row in rows:
+            key = row["root"], row["session"]
+            if row["root"] not in roots or states.get(key) not in ("idle", "working"):
+                continue
+            if db.execute(
+                """SELECT 1 FROM decisions WHERE root=? AND session=? AND acknowledged IS NULL
+                UNION ALL SELECT 1 FROM permissions WHERE root=? AND session=? AND closed IS NULL
+                UNION ALL SELECT 1 FROM followups WHERE root=? AND session=?""",
+                key * 3,
+            ).fetchone():
+                continue
+            if (
+                row["kind"] != "input"
+                and not db.execute(
+                    "SELECT 1 FROM decisions WHERE root=? AND session=? AND acknowledged>=?",
+                    (*key, row["created"]),
+                ).fetchone()
+            ):
+                continue
+            db.execute("UPDATE last_attention SET blocked=0 WHERE root=? AND session=?", key)
+            db.execute(
+                "DELETE FROM attention_alerts WHERE root=? AND item=?", (key[0], "input:" + key[1])
+            )
+            inbox.event(db, *key, "chief_clear", "Previous blocker resolved")
+
+
+def reserve_wake(
+    uid: str,
+    root: str,
+    sid: str,
+    target: str,
+    *,
+    chief: Decisions | None = None,
+    resume: bool = False,
+) -> bool:
+    """Claim before sending. One pickup reminder or two queue nudges per original item."""
     now = time.time()
-    if not 15 <= now - row["created"] <= 86400:
-        return False
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM attention_alerts WHERE sent<?", (now - 7 * 86400,))
-        if not db.execute("SELECT 1 FROM followups WHERE id=?", (row["id"],)).fetchone():
+        if db.execute(
+            """SELECT 1 FROM launches l JOIN deadlines d USING(mission)
+            WHERE l.root=? AND l.session=? AND d.due<=?""",
+            (root, sid, now),
+        ).fetchone():
             return False
-        root = row["root"]
-        throttle = "terminal:" + row["target"]
+        if resume:
+            if (
+                not chief
+                or not db.execute(
+                    """SELECT 1 FROM decisions WHERE id=? AND root=? AND session=?
+                AND answer IS NOT NULL AND answered BETWEEN ? AND ?
+                AND delivered IS NULL AND acknowledged IS NULL""",
+                    (uid, root, sid, now - 86400, now - ACK_TIMEOUT),
+                ).fetchone()
+            ):
+                return False
+        elif not db.execute(
+            """SELECT 1 FROM followups WHERE id=? AND root=? AND session=? AND target=?
+            AND created BETWEEN ? AND ?""",
+            (uid, root, sid, target, now - 86400, now - 15),
+        ).fetchone():
+            return False
+        throttle = "terminal:" + target
         if db.execute(
             "SELECT 1 FROM attention_alerts WHERE root=? AND item=? AND sent>?",
             (root, throttle, now - 45),
         ).fetchone():
             return False
-        for attempt in (1, 2):
+        for attempt in (1,) if resume else (1, 2):
             if db.execute(
                 "INSERT OR IGNORE INTO attention_alerts VALUES(?,?,?)",
-                (root, f"wake:{attempt}:" + row["id"], now),
+                (root, f"wake:{attempt}:" + uid, now),
             ).rowcount:
                 db.execute(
                     "INSERT OR REPLACE INTO attention_alerts VALUES(?,?,?)", (root, throttle, now)
                 )
+                if chief:
+                    kind = "chief_resume" if resume else "chief_wake"
+                    chief.event(
+                        db, root, sid, kind, "Pickup reminder" if resume else "Inbox wake-up"
+                    )
                 return True
     return False
+
+
+def recent_wakes() -> set[tuple[str, str]]:
+    """Give an agent one receipt interval to respond before escalating."""
+    with database() as db:
+        return {
+            (row["root"], row["item"].split(":")[-1])
+            for row in db.execute(
+                "SELECT root,item FROM attention_alerts WHERE item LIKE 'wake:%' AND sent>?",
+                (time.time() - ACK_TIMEOUT,),
+            )
+        }
 
 
 def flush(inbox: Decisions, titles: dict[tuple[str, str], str]) -> None:

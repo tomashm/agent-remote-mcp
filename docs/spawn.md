@@ -24,23 +24,25 @@ Use `list_missions` to compare the interruption attempts and follow-up observati
 
 ## Working rules
 
-Create `~/.config/agent-remote-mcp/rules.toml` with permissions `600`. Put one rule per line. Use project names from `list_projects` for optional additions.
+The optional file `~/.config/agent-remote-mcp/rules.toml` must be owned by you with permissions `600`. All fields are optional. Without the file, the server adds no working rules.
 
 ```toml
-rules = """
-Check the diff before committing.
-Report which tests ran.
-"""
+autonomy = "normal"
+rules = "Report which tests ran."
 
 [projects]
 example = "Run the offline suite."
 ```
 
-`spawn_agent` reads the file at launch and puts the rules before the task, including for one-shot agents. Follow-up messages stay unchanged. Keep the combined rules within 1,000 characters per project. Invalid settings stop the launch. Keep secrets out. Rules can appear in CLI arguments and transcripts and go to the model provider.
+| `autonomy` | New agents | [Chief answers](coordination.md#delegated-answers) |
+| --- | --- | --- |
+| `cautious` | Ask before unrequested changes | Leave all questions to the user |
+| `normal` | Handle routine, reversible steps | Require an explicit yes option |
+| `independent` | Resolve blockers and continue other work while waiting | Also allow direct yes/no questions without options |
 
-The server skips lines already in the selected CLI's global instructions, ignoring differences in spacing and list markers. It checks `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` (or `AGENTS.override.md`) or `~/.gemini/GEMINI.md`. It never copies those files into the prompt.
+Omit `autonomy` to skip preset wording and keep existing delegation settings. Only `chief.md` can delegate an answer. The chief uses the same rules and omits project additions for cross-project advice.
 
-The isolated [coordinator](coordination.md#optional-coordinator) gets the same rules. Cross-project advice uses only the common rules. Only [`chief.md`](coordination.md#delegated-answers) can delegate a decision.
+`spawn_agent` reads the file at launch and puts the preset and rules before the task. It skips lines already in the CLI's global instructions. Use one rule per line and project names from `list_projects`. Keep custom rules within 1,000 characters per project. Invalid settings stop the launch. Keep secrets out of prompts, CLI arguments and transcripts.
 
 ## Agent flags
 

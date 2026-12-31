@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from . import side
 from .backend import Agent, startup_prompt, validate_prompt
 from .outcomes import PRIVATE
-from .rules import SECRET, read_rules, working_rules
+from .rules import SECRET, load_rules, read_rules
 
 # These are vetoes. Only the user's file can delegate work.
 REVIEW = re.compile(
@@ -52,7 +52,10 @@ class Approval(BaseModel, extra="forbid", strict=True):
     reason: str = Field(min_length=1, max_length=240)
 
 
-def instructions(root: Path) -> dict[str, str] | None:
+def instructions(root: Path, *, has_options: bool) -> dict[str, str] | None:
+    settings = load_rules()
+    if settings.autonomy == "cautious" or (settings.autonomy == "normal" and not has_options):
+        return None
     try:
         user = read_rules(Path.home() / ".config/agent-remote-mcp", "chief.md", private=True)
     except FileNotFoundError:
@@ -67,7 +70,7 @@ def instructions(root: Path) -> dict[str, str] | None:
             continue
     if not any(text.strip() for text in files.values()):
         return None
-    if rules := working_rules(root.name):
+    if rules := settings.text(root.name):
         files["rules.toml"] = rules
     return {"chief.md": user, **files}
 

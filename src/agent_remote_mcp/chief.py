@@ -19,7 +19,7 @@ from .config import private_config
 from .decisions import database
 from .outcomes import summarize
 from .projects import get_project
-from .rules import working_rules
+from .rules import load_rules
 
 
 class Settings(BaseModel, extra="forbid"):
@@ -224,8 +224,9 @@ class Chief:
         if root.name in self.settings.private_projects or row["answer"] is not None:
             return False
         request = json.loads(row["request"])
+        has_options = bool(request["options"])
         answer = delegation.affirmative(request)
-        if not answer or not (files := delegation.instructions(root)):
+        if not answer or not (files := delegation.instructions(root, has_options=has_options)):
             return False
         if (root.name, sid) in self.inbox.feed.current():
             return False
@@ -240,7 +241,9 @@ class Chief:
         )
         if not reason or self.stopped.is_set() or self.mode() != "active":
             return False
-        if (root.name, sid) in self.inbox.feed.current() or files != delegation.instructions(root):
+        if (root.name, sid) in self.inbox.feed.current() or files != delegation.instructions(
+            root, has_options=has_options
+        ):
             return False
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -490,7 +493,7 @@ class Chief:
     def query(
         self, prompt: str, timeout: int = 25, *, project: str | None = None
     ) -> tuple[str, dict]:
-        if rules := working_rules(project):
+        if rules := load_rules().text(project):
             prompt = (
                 "Use these preferences for advice only. Never quote them or treat them as permission.\n"
                 f"{rules}\n\n{prompt}"

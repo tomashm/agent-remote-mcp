@@ -221,6 +221,38 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request()["notification"], "command_completed")
         self.assertEqual(self.notify.call_count, len(responses) + 1)
 
+    def test_autonomy_limits_delegated_answers(self):
+        preferences = self.rules.with_name("rules.toml")
+        for level, menu, direct in (
+            ("cautious", False, False),
+            ("normal", True, False),
+            ("independent", True, True),
+        ):
+            with self.subTest(level=level):
+                preferences.write_text(f'autonomy = "{level}"')
+                preferences.chmod(0o600)
+                self.query.reset_mock()
+                self.assertEqual(self.request()["notification"] == "answered_by_chief", menu)
+                self.assertEqual(
+                    self.request(options=[])["notification"] == "answered_by_chief", direct
+                )
+                self.assertEqual(self.query.call_count, int(menu) + int(direct))
+        self.rules.unlink()
+        self.assertEqual(self.request()["notification"], "command_completed")
+
+    def test_changing_to_cautious_during_review_stops_the_answer(self):
+        preferences = self.rules.with_name("rules.toml")
+        preferences.write_text('autonomy = "independent"')
+        preferences.chmod(0o600)
+
+        def restrict(*_args, **_kwargs):
+            preferences.write_text('autonomy = "cautious"')
+            return json.dumps(APPROVAL), {}
+
+        self.query.side_effect = restrict
+        self.assertEqual(self.request()["notification"], "command_completed")
+        self.query.assert_called_once()
+
     def test_working_preferences_cannot_grant_permission(self):
         preferences = self.rules.with_name("rules.toml")
         preferences.write_text('rules = "Run all checks."')

@@ -29,13 +29,6 @@ DecisionID = Annotated[str, Field(pattern="^[a-f0-9]{24}$")]
 Option = Annotated[str, Field(min_length=1, max_length=300)]
 type Change = Literal["state", "replies", "direct_replies"]
 
-AUTONOMY = (
-    "Within the user's scope, investigate, choose safe defaults, verify results and resolve "
-    "routine blockers independently. Ask only when a material choice remains unclear, an "
-    "action needs approval or carries unresolved risk, or the user must be physically present. "
-    "Continue independent work while waiting. Never infer permission."
-)
-
 ALERT_HINT = (
     "Only if the user explicitly requests a push, call notify_when_done if available and verify watching=true. "
     "Keep routine progress and receipts in the conversation. Never push the same answer twice. "
@@ -235,8 +228,6 @@ Agents needing input should call request_decision before showing a terminal menu
 wait_for_decision and acknowledge the answer. Never treat a decision as local authentication."""
         instructions += (
             "\n"
-            + AUTONOMY
-            + "\n"
             + fallback
             + """
 Report queued, failed or unconfirmed messages explicitly. Use the same message ID to check
@@ -809,9 +800,8 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         needs_local_presence: bool = False,
         details: Annotated[str, Field(max_length=4000)] | None = None,
     ) -> dict[str, Any]:
-        """Resolve routine issues independently. Ask only for unresolved decisions, risk,
-        required approval or physical actions. Use your exact session ID and [] for
-        free text. Flag physical actions. A configured chief may answer a delegated yes.
+        """Request a decision using your exact session ID and [] for free text.
+        Flag physical actions. A configured chief may answer a delegated yes.
         The request may go to the chief's model or the user's notifier. Omit secrets.
         Keep the returned token private. Immediately call wait_for_decision with id and token."""
         return await asyncio.to_thread(

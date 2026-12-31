@@ -59,16 +59,44 @@ class WorkingRulesTests(unittest.IsolatedAsyncioTestCase):
         codex.symlink_to(claude)
         agy.write_text("1. Run tests.\nDo not Check the diff.")
         for agent in ("claude", "codex"):
-            self.assertEqual(rules.working_rules("example", agent), "Run tests.\nWork offline.")
-        self.assertEqual(rules.working_rules("example", "agy"), "Check the diff.\nWork offline.")
+            self.assertEqual(rules.load_rules().text("example", agent), "Run tests.\nWork offline.")
+        self.assertEqual(
+            rules.load_rules().text("example", "agy"), "Check the diff.\nWork offline."
+        )
         codex.with_name("AGENTS.override.md").write_text("Run tests.")
         self.assertEqual(
-            rules.working_rules("other", "codex"), "Check the diff.\nUse the simulator."
+            rules.load_rules().text("other", "codex"), "Check the diff.\nUse the simulator."
         )
         self.path.write_text('rules = "Run tests."')
         self.assertEqual(rules.launch_prompt("example", "agy", TASK), TASK)
         self.path.unlink()
         self.assertEqual(rules.launch_prompt("example", "claude", TASK), TASK)
+
+    async def test_autonomy_is_opt_in_and_precedes_custom_rules(self):
+        self.path.unlink()
+        server = build_server(self.hub)
+        guide = (server.instructions or "") + " ".join(
+            tool.description or "" for tool in await server.list_tools()
+        )
+        self.assertNotIn("Resolve routine issues independently", guide)
+        self.assertNotIn("choose safe defaults", guide)
+        for level, prompt in rules.PROMPTS.items():
+            self.assertNotIn(prompt, guide)
+            self.path.write_text(f'autonomy = "{level}"\n')
+            self.path.chmod(0o600)
+            for agent in AGENTS:
+                self.assertEqual(
+                    rules.launch_prompt("example", agent, TASK),
+                    f"[Working rules]\n{prompt}\n\n[Task]\n{TASK}",
+                )
+        self.path.write_text('autonomy = "normal"\n' + CONFIG)
+        self.assertEqual(
+            rules.load_rules().text("example"),
+            rules.PROMPTS["normal"] + "\nCheck the diff.\nRun tests.\nWork offline.",
+        )
+        self.path.write_text('autonomy = "unknown"')
+        with self.assertRaisesRegex(ValueError, "Invalid rules"):
+            rules.launch_prompt("example", "codex", TASK)
 
     async def test_terminal_launch_keeps_task_and_decision_hint(self):
         helpers = self.path.with_name("helpers.toml")
@@ -139,7 +167,7 @@ class WorkingRulesTests(unittest.IsolatedAsyncioTestCase):
             launch.assert_not_called()
         self.path.chmod(0o644)
         with self.assertRaisesRegex(ValueError, "private file"):
-            rules.working_rules("example")
+            rules.load_rules().text("example")
 
     def test_isolated_advice_and_delegation_share_rules_without_extending_authority(self):
         chief = Chief(Settings(enabled=True))
@@ -161,11 +189,11 @@ class WorkingRulesTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("simulator", prompt)
         self.assertNotIn("Work offline.", general)
         (self.root / "AGENTS.md").write_text("Use local tools.")
-        self.assertIsNone(delegation.instructions(self.root))
+        self.assertIsNone(delegation.instructions(self.root, has_options=True))
         policy = self.path.with_name("chief.md")
         policy.write_text("Run the formatter.")
         policy.chmod(0o600)
-        files = delegation.instructions(self.root)
+        files = delegation.instructions(self.root, has_options=True)
         assert files
         self.assertEqual(files["rules.toml"], "Check the diff.\nRun tests.\nWork offline.")
         self.assertIn(files["rules.toml"], first)

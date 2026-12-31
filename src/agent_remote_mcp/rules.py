@@ -4,6 +4,7 @@ import os
 import re
 import stat
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -20,9 +21,44 @@ TASK = "\n\n[Task]\n"
 INBOX = "\n\nIf you need a user decision, before opening a menu run "
 
 
+type Autonomy = Literal["cautious", "normal", "independent"]
+PROMPTS: dict[Autonomy, str] = {
+    "cautious": "Investigate first. Ask before making changes the user did not explicitly request.",
+    "normal": "Handle routine, reversible steps. Ask before consequential choices.",
+    "independent": "Take initiative within scope. Resolve blockers and keep working while awaiting approval.",
+}
+
+
 class Settings(BaseModel, extra="forbid"):
+    autonomy: Autonomy | None = None
     rules: str = ""
     projects: dict[str, str] = {}
+
+    def text(self, project: str | None, agent: Agent | None = None) -> str:
+        text = (self.rules + "\n" + (self.projects.get(project, "") if project else "")).strip()
+        if SECRET.search(text) or len(text) > 1000:
+            raise ValueError("Check rules.toml for credentials or more than 1000 characters.")
+        if self.autonomy:
+            text = PROMPTS[self.autonomy] + "\n" + text
+        if not text:
+            return ""
+        validate_prompt(text)
+        known = (
+            {comparison_key(line) for line in global_instructions(agent).splitlines()}
+            if agent
+            else set()
+        )
+        result = []
+        for line in text.splitlines():
+            key = comparison_key(line)
+            if key and key not in known:
+                known.add(key)
+                result.append(line.strip())
+        return "\n".join(result)
+
+
+def load_rules() -> Settings:
+    return private_config("rules", Settings) or Settings()
 
 
 def read_rules(directory: Path, name: str, *, private: bool = False) -> str:
@@ -76,32 +112,8 @@ def comparison_key(line: str) -> str:
     return re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", " ".join(line.split()))
 
 
-def working_rules(project: str | None, agent: Agent | None = None) -> str:
-    settings = private_config("rules", Settings)
-    if settings is None:
-        return ""
-    text = settings.rules + "\n" + (settings.projects.get(project, "") if project else "")
-    if not text.strip():
-        return ""
-    validate_prompt(text)
-    if SECRET.search(text) or len(text.strip()) > 1000:
-        raise ValueError("Check rules.toml for credentials or more than 1000 characters.")
-    known = (
-        {comparison_key(line) for line in global_instructions(agent).splitlines()}
-        if agent
-        else set()
-    )
-    result = []
-    for line in text.splitlines():
-        key = comparison_key(line)
-        if key and key not in known:
-            known.add(key)
-            result.append(line.strip())
-    return "\n".join(result)
-
-
 def launch_prompt(project: str, agent: Agent, task: str, decision_cli: str | None = None) -> str:
-    rules = working_rules(project, agent)
+    rules = load_rules().text(project, agent)
     if decision_cli:
         task += (
             f"{INBOX}`{decision_cli}` with JSON on stdin containing question, options (or []), "

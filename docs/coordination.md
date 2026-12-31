@@ -71,7 +71,7 @@ Set `auto_wake = false` in the notification settings to stop both types of remin
 
 ## Delegated answers
 
-The chief uses the same [working rules](spawn.md#working-rules) as new agents. They can restrict a delegated answer. They cannot authorize one.
+The chief uses the same [working rules](spawn.md#working-rules) as new agents. The optional `autonomy` setting can limit which questions it answers. Only `chief.md` grants permission.
 
 To opt in, enable the coordinator and create `~/.config/agent-remote-mcp/chief.md` with mode `600`. Put each standing delegation on one line. For example, “Agents may run the offline test suite after editing.” Removing the file stops new automatic answers. No restart is needed for rule changes.
 

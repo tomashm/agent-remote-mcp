@@ -30,7 +30,7 @@ The coordinator is off by default. Control clients always have the same three to
 | `active` | Check `chief_today` for a digest. Ask `ask_chief` for advice or read `chief_log`. |
 | `unavailable` | Check receipts and outstanding items directly before taking over. Check the private configuration, history and CLI sign-in. |
 
-The coordinator records status changes, watches new work and flags blockers for review. Its only actions are local records and advice. It cannot send orders, answer decisions, sign in, pay, delete anything or grant local approvals. Treat model advice and event text as untrusted. A completed turn still needs verification.
+The coordinator records status changes, watches new work and flags blockers for review. By default it only records and advises. A separate [private rule file](#delegated-answers) lets it answer routine inbox questions. It cannot send orders, operate a terminal, sign in, pay, delete anything or grant local approvals. Treat model advice and event text as untrusted.
 
 To enable it, create `~/.config/agent-remote-mcp/chief.toml` outside your projects with permissions `600`. Restart the control server after changing the file.
 
@@ -48,7 +48,7 @@ Choose `claude` or `codex`. Both `model` and `effort` are optional. Omit either 
 
 Enabling the coordinator allows its CLI to send project names, session IDs and event types to the model provider. Put project names in `private_projects` to exclude them from coordination. Keep private details out of questions sent to `ask_chief`.
 
-Set `include_replies = true` for short local summaries of observed completions. The server recognizes a fixed vocabulary in English and Norwegian. For example, a reply about editing an endpoint and passing tests can yield “edits, tests passed, API”. These are reported topics. Check the builder for exact results. Unknown topics, terminal output, one-shot helpers, disposable forks, truncated replies and replies marked private are skipped. The coordinator gets no raw replies, questions from the decision inbox, file names or message bodies.
+Set `include_replies = true` for short local summaries of observed completions. The server recognizes a fixed vocabulary in English and Norwegian. For example, a reply about editing an endpoint and passing tests can yield “edits, tests passed, API”. These are reported topics. Check the builder for exact results. Unknown topics, terminal output, one-shot helpers, disposable forks, truncated replies and replies marked private are skipped. Routine advice calls omit raw replies, inbox questions, file names and message bodies.
 
 If two sessions in the same project report edits mentioning the same relative file path within 30 minutes, the coordinator flags possible overlap for review. This is a hint. The server compares paths in memory and forgets them on restart. It never changes either session.
 
@@ -57,6 +57,18 @@ Routine completions, new messages and delivery receipts cost no model calls. A p
 Ask “What needed review today?” The tool `chief_log(day, project, offset)` defaults to today in server local time and all configured projects. It returns totals, up to three recent highlights and 25 records per page, newest first. With reply summaries enabled the digest includes the twelve most frequent topic combinations and twelve recent session summaries. Each entry identifies the session, event, decision, reason and action. Batch advice appears on the last entry that needed review. For another day use `YYYY-MM-DD`. The optional `ask_chief(question, project)` sends today's digest and latest 25 records to the chosen model on demand.
 
 The private log shares `decisions.sqlite3` and the [attention history settings](notifications.md#find-the-source-of-an-alert). Retention defaults to seven days. Setting `retention_days = 0` disables coordination. With `include_summary = false`, the worker keeps only structured records and skips automatic model calls. Turning the coordinator off leaves unexpired records readable.
+
+## Delegated answers
+
+To opt in, enable the coordinator and create `~/.config/agent-remote-mcp/chief.md` with mode `600`. Put each standing delegation on one line. For example, “Agents may run the offline test suite after editing.” Removing the file stops new automatic answers. No restart is needed for rule changes.
+
+For each eligible [inbox question](decisions.md), the chief reads that file and the project root's `AGENTS.md` and `CLAUDE.md` when present. At least one project file is required. Project instructions can narrow the user's delegation. All files must be user-owned regular UTF-8 files of at most 32 KiB each, without links or group or public write access.
+
+The isolated CLI can send these files and the full request, including options, recommendation and details, to its model provider. Keep secrets out of them. Private projects and servers with summaries or retention disabled skip delegation. A review may use model quota and takes up to 25 seconds.
+
+The chief can select one explicit “Yes” or “Ja” option, including a labelled choice like “Yes, run tests”. With no options it can return a plain yes to a direct question such as “Can I run the tests?” The model must cite a matching line from the user's file and explain why it covers every action. A recommendation cannot grant permission. Uncertainty, conflicting rules, risk, cost, irreversible changes, authentication, local approvals, physical steps and review failures leave the question with the user.
+
+Ask “What did the chief answer today?” The briefing includes the five latest answers and reasons under `chief_today.answers`, even after pickup. Use `chief_log` for the full day and [answer_decision](decisions.md#correct-a-chief-answer) to withdraw or change one.
 
 ## Cache use
 

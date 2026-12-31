@@ -83,7 +83,8 @@ def local_tool(port: int, access: Access, name: str, arguments: dict) -> dict:
         "method": "tools/call",
         "params": {"name": name, "arguments": arguments},
     }
-    conn = HTTPConnection("127.0.0.1", port, timeout=15)
+    # The first request can include a bounded chief review followed by a notification.
+    conn = HTTPConnection("127.0.0.1", port, timeout=45 if name == "request_decision" else 15)
     try:
         if not requires_key(HTTPConnection("127.0.0.1", port, timeout=3), access):
             raise ValueError("Check the local server port and --allow-control setting.")
@@ -187,6 +188,8 @@ def decide(port: int, access: Access, session_id: str, resume: str | None) -> No
             return
         if result["answer"] is not None:
             answer = {key: result[key] for key in ("id", "answer", "needs_local_presence")}
+            if "answered_by" in result:
+                answer["answered_by"] = result["answered_by"]
             print(json.dumps(answer, ensure_ascii=False), flush=True)
             pickup["acknowledge"] = True
 

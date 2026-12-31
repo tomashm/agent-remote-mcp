@@ -13,6 +13,7 @@ attention.toml
 placement.toml
 helpers.toml
 chief.toml
+chief.md
 decisions.sqlite3*
 spawn.toml
 oauth.sqlite3*

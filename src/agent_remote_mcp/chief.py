@@ -1,4 +1,4 @@
-"""Optional event consumer. Its only actions are internal notes and review flags."""
+"""Optional coordinator for the decision inbox and daily briefing."""
 
 import json
 import sqlite3
@@ -12,7 +12,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, Field, StrictBool, model_validator
 
-from . import side
+from . import delegation, side
 from .attention import Attention
 from .backend import timestamp, validate_prompt
 from .config import private_config
@@ -109,6 +109,16 @@ POLICY = (
 )
 
 
+def inbox_answer(row: sqlite3.Row) -> dict:
+    return {
+        "decision_id": row["id"],
+        "question": row["question"],
+        "answer": row["answer"],
+        "overridden_at": timestamp(row["overridden"]) if row["overridden"] else None,
+        "prior_receipt": row["prior_receipt"],
+    }
+
+
 class Chief:
     def __init__(self, settings: Settings | None = None):
         self.error = False
@@ -152,6 +162,8 @@ class Chief:
                     [(str(root),) for root in self.backend.roots.values()],
                 )
             self.inbox.wake = self.wake
+            if self.inbox.history.include_summary:
+                self.inbox.consult = self.decide
         except (OSError, ValueError, sqlite3.Error):
             self.error = True
 
@@ -186,7 +198,65 @@ class Chief:
             if p.name not in self.settings.private_projects and p.is_dir() and p.resolve() == p
         ]
 
-    def log(self, day: date, project: str | None, offset: int) -> dict:
+    def decide(self, uid: str) -> bool:
+        """Only the server receiving a new request can answer it. Never replay old questions."""
+        if self.mode() != "active" or not self.inbox.history.include_summary:
+            return False
+        with database() as db:
+            row = self.inbox.find(db, uid)
+        root, sid = Path(row["root"]), row["session"]
+        if root.name in self.settings.private_projects or row["answer"] is not None:
+            return False
+        request = json.loads(row["request"])
+        answer = delegation.affirmative(request)
+        if not answer or not (files := delegation.instructions(root)):
+            return False
+        if (root.name, sid) in self.inbox.feed.current():
+            return False
+        reason = delegation.evaluate(
+            files,
+            request,
+            answer,
+            agent=self.settings.agent,
+            model=self.settings.model,
+            effort=self.settings.effort,
+            cancel=self.stopped,
+        )
+        if not reason or self.stopped.is_set() or self.mode() != "active":
+            return False
+        if (root.name, sid) in self.inbox.feed.current() or files != delegation.instructions(root):
+            return False
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = self.inbox.find(db, uid)
+            if (
+                current["answer"] is not None
+                or current["notification"] != "pending"
+                or self.stopped.is_set()
+                or db.execute(
+                    "SELECT 1 FROM permissions WHERE root=? AND session=? AND closed IS NULL",
+                    (str(root), sid),
+                ).fetchone()
+            ):
+                return False
+            now = time.time()
+            seq = self.inbox.event(db, str(root), sid, "chief_answer", "Chief answered yes")
+            if seq is None:
+                raise ValueError("Chief answers require history.")
+            db.execute(
+                """INSERT INTO chief_log VALUES(?,?,?,?,'chief_answer','answered',?,
+                   'Answered yes in the inbox',NULL)""",
+                (seq, str(root), sid, now, reason),
+            )
+            db.execute("INSERT INTO chief_answers(id,seq,answer) VALUES(?,?,?)", (uid, seq, answer))
+            db.execute(
+                """UPDATE decisions SET answer=?,answered=?,notification='answered_by_chief'
+                   WHERE id=?""",
+                (answer, now, uid),
+            )
+        return True
+
+    def log(self, day: date, project: str | None, offset: int, *, for_model: bool = False) -> dict:
         roots = self.roots(project)
         result = {
             "mode": self.mode(),
@@ -225,11 +295,31 @@ class Chief:
                     if include_reports
                     else "chief_log"
                 )
+                show_answers = self.inbox.history.include_summary and not for_model
+                if show_answers:
+                    source += " LEFT JOIN chief_answers USING(seq)"
+                    fields += ",id,answer,overridden,prior_receipt"
+                    fields += """, (SELECT json_extract(request,'$.question') FROM decisions
+                                    WHERE decisions.id=chief_answers.id) AS question"""
                 rows = db.execute(
                     f"SELECT {fields} FROM {source} WHERE {where} ORDER BY seq DESC LIMIT 25 OFFSET ?",
                     (*args, offset),
                 )
                 digest: dict = {"counts": totals}
+                if show_answers and "answered" in totals:
+                    digest["answers"] = [
+                        {
+                            "project": Path(row["root"]).name,
+                            "at": timestamp(row["created"]),
+                            "reason": row["reason"],
+                            **inbox_answer(row),
+                        }
+                        for row in db.execute(
+                            f"""SELECT {fields} FROM {source} WHERE {where}
+                            AND decision='answered' ORDER BY seq DESC LIMIT 5""",
+                            args,
+                        )
+                    ]
                 if self.inbox.history.include_summary:
                     if include_reports:
                         digest["topics"] = dict(
@@ -269,7 +359,11 @@ class Chief:
                             "project": Path(row["root"]).name,
                             "at": timestamp(row["created"]),
                             "session_id": row["session"],
-                            **{key: row[key] for key in ("kind", "decision", "reason", "action")},
+                            **{key: row[key] for key in ("kind", "decision", "action")},
+                            "reason": row["reason"]
+                            if show_answers or row["kind"] != "chief_answer"
+                            else "Delegated by standing rules",
+                            **(inbox_answer(row) if show_answers and row["id"] else {}),
                             "summary": row["summary"],
                             "advice": row["advice"] if self.inbox.history.include_summary else None,
                         }
@@ -302,6 +396,11 @@ class Chief:
                     f"UPDATE chief_log SET advice=NULL WHERE root IN ({scope}) AND advice IS NOT NULL",
                     roots,
                 )
+                db.execute(
+                    f"""UPDATE chief_log SET reason='Delegated by standing rules'
+                    WHERE root IN ({scope}) AND kind='chief_answer'""",
+                    roots,
+                )
             rows = db.execute(
                 f"""SELECT e.* FROM events e JOIN chief_cursor c USING(root)
                 WHERE e.root IN ({scope}) AND e.seq>c.seq AND e.created>=?
@@ -310,7 +409,18 @@ class Chief:
             ).fetchall()
             for row in rows:
                 kind = row["kind"]
-                if kind in ("completed", "read", "delivered", "notification", "answered"):
+                db.execute("UPDATE chief_cursor SET seq=? WHERE root=?", (row["seq"], row["root"]))
+                if kind == "chief_answer":
+                    # The answer and its log entry were committed together.
+                    continue
+                if kind in (
+                    "completed",
+                    "read",
+                    "delivered",
+                    "notification",
+                    "answered",
+                    "overridden",
+                ):
                     decision, reason, action = (
                         "record",
                         "Status update only",
@@ -341,7 +451,6 @@ class Chief:
                         action,
                     ),
                 )
-                db.execute("UPDATE chief_cursor SET seq=? WHERE root=?", (row["seq"], row["root"]))
         return rows
 
     def query(self, prompt: str, timeout: int = 25) -> tuple[str, dict]:
@@ -357,7 +466,7 @@ class Chief:
 
     def ask(self, question: str, project: str | None) -> dict:
         validate_prompt(question)
-        daily = self.log(date.today(), project, 0)
+        daily = self.log(date.today(), project, 0, for_model=True)
         if daily["mode"] != "active":
             return {"mode": daily["mode"], "next_step": "Check sessions and receipts directly."}
         if not daily["count"]:
@@ -438,7 +547,8 @@ class Chief:
                 advice_seq = row["seq"]
             if not data:
                 continue
-            context = self.log(date.today(), project, 0)["daily_summary"].get("work", [])[:4]
+            daily = self.log(date.today(), project, 0, for_model=True)
+            context = daily["daily_summary"].get("work", [])[:4]
             self.cache.due = None
             answer, usage = self.query(
                 json.dumps(

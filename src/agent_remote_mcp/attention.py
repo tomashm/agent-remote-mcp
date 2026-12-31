@@ -352,10 +352,15 @@ class Attention:
                 raise ValueError(
                     "Only overdue remote answers on a local HTTP server can be resumed."
                 )
+            note = (
+                "The user replaced the chief's answer. Collect the correction even if you saw the original."
+                if item.get("overridden_at")
+                else "If already received, ignore this reminder."
+            )
             return self.send(
                 sid,
                 f"Collect your pending decision with {self.decision_cli} --resume {uid} "
-                f"--session-id {sid}. Do not ask again. If already received, ignore this reminder.",
+                f"--session-id {sid}. Do not ask again. {note}",
                 idle_in=self.backend.roots[item["project"]],
             )
         with database() as db:

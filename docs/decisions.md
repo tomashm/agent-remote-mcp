@@ -2,6 +2,15 @@
 
 [Enable control](oauth.md#enable-control) and refresh the connector's tools. Ask “What needs me?” The assistant calls `what_needs_me` for decisions, sessions waiting for input, unconfirmed messages and incomplete launches. It can read the oldest open question and relay your choice with `answer_decision(id, answer)`. An answer goes directly to the requester through MCP. It never types into a draft, selects a terminal option or approves a local login.
 
+## Correct a chief answer
+
+When [delegation](coordination.md#delegated-answers) is enabled, a routine yes can reach the requester without a “Decision needed” alert. Ask “What did the chief decide?” to hear the questions, answers and reasons. Use the `decision_id` from `what_needs_me` or `chief_log`.
+
+- To withdraw a chief answer and reopen the question, call `answer_decision(id, override_chief=true)`.
+- To replace it, call `answer_decision(id, answer="Wait", override_chief=true)`. Only relay an explicit user choice.
+
+The original answer stays in the log with `overridden_at`. A replacement needs a fresh receipt. If `prior_receipt` is `delivered` or `read`, check with the agent immediately. The agent may already have acted or stopped listening. Editing the inbox cannot undo work. The chief never reconsiders a reopened question or changes a user's answer.
+
 ## When an agent gets stuck
 
 Ask “Did the agent get my answer?” The assistant can check receipts in `list_decisions`. For an overdue answer on a loopback HTTP server, `follow_up(id, "resume_decision")` can remind the original idle external agent to collect it locally. The reminder contains neither the answer nor the pickup token. It requires the local CLI and cannot handle physical steps.

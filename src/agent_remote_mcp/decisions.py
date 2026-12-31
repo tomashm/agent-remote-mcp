@@ -9,7 +9,7 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Annotated, Any
@@ -23,6 +23,9 @@ from .projects import get_project
 from .sessions import Sessions
 
 ACK_TIMEOUT = 60
+
+WITH_SOURCE = """SELECT decisions.*,chief_answers.answer AS chief_answer,overridden,prior_receipt
+                 FROM decisions LEFT JOIN chief_answers USING(id)"""
 
 
 class RemoteControl(BaseModel, extra="forbid"):
@@ -58,6 +61,9 @@ def database() -> Generator[sqlite3.Connection]:
             id TEXT PRIMARY KEY, root TEXT NOT NULL, session TEXT NOT NULL, created REAL NOT NULL,
             request TEXT NOT NULL, token TEXT NOT NULL, notification TEXT NOT NULL,
             answer TEXT, answered REAL, delivered REAL, acknowledged REAL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS chief_answers(
+            id TEXT PRIMARY KEY, seq INTEGER UNIQUE NOT NULL, answer TEXT NOT NULL,
+            overridden REAL, prior_receipt TEXT)""")
         db.execute("""CREATE TABLE IF NOT EXISTS followups(
             id TEXT PRIMARY KEY, root TEXT NOT NULL, created REAL NOT NULL, session TEXT,
             target TEXT, original TEXT, status TEXT NOT NULL, workspace TEXT, waiting_for TEXT)""")
@@ -107,7 +113,7 @@ def describe(row: sqlite3.Row) -> dict[str, Any]:
         failure = "No acknowledgement" if row["delivered"] else "No pickup"
     else:
         state = "delivered" if row["delivered"] else "queued"
-    return {
+    result = {
         "id": row["id"],
         "session_id": row["session"],
         "project": Path(row["root"]).name,
@@ -121,6 +127,18 @@ def describe(row: sqlite3.Row) -> dict[str, Any]:
         "delivered_at": timestamp(row["delivered"]) if row["delivered"] else None,
         "read_at": timestamp(row["acknowledged"]) if row["acknowledged"] else None,
     }
+    if row["chief_answer"] is not None:
+        result["answered_by"] = "chief"
+        if row["overridden"] is not None:
+            result["answered_by"] = "user" if row["answer"] is not None else None
+            result["overridden_at"] = timestamp(row["overridden"])
+            result["prior_receipt"] = row["prior_receipt"]
+            if row["prior_receipt"] != "queued":
+                result["warning"] = (
+                    "The requester already received the chief's answer. Check with the agent. "
+                    "Changing the inbox cannot undo work or guarantee pickup of a correction."
+                )
+    return result
 
 
 class Decisions:
@@ -131,6 +149,7 @@ class Decisions:
         self.feed = Feed(self)
         self.notifications = notifications
         self.wake: threading.Event | None = None
+        self.consult: Callable[[str], bool] | None = None
         self.history = private_config("attention", History) or History()
 
     def record(self, project: str, sid: str, kind: str, text: str) -> None:
@@ -153,7 +172,7 @@ class Decisions:
         *,
         message_id: str | None = None,
         push: bool = False,
-    ) -> None:
+    ) -> int | None:
         """Commit the transition, voice event and any pending push together."""
         now = time.time()
         keep = self.history.retention_days
@@ -166,13 +185,15 @@ class Decisions:
                 (root, sid, now, kind, summary),
             )
         if keep or push:
-            db.execute(
+            event = db.execute(
                 """INSERT INTO events(root,session,created,kind,summary,message_id,push_after)
                    VALUES(?,?,?,?,?,?,?)""",
                 (root, sid, now, kind, summary, message_id, now if push else None),
             )
             if self.wake:
                 self.wake.set()
+            return event.lastrowid
+        return None
 
     def message_event(self, project: str, sid: str) -> None:
         """Record activity without copying the instruction or replacing a pending alert."""
@@ -359,7 +380,16 @@ class Decisions:
                    VALUES(?,?,?,?,?,?,'pending')""",
                 (uid, str(root), sid, time.time(), request, token),
             )
-        # Commit first. A notifier failure must never lose the question.
+        # Never hold the write lock while consulting the chief or notifying the user.
+        ticket = {"id": uid, "session_id": sid, "token": token}
+        if not needs_local_presence and self.consult:
+            try:
+                if self.consult(uid):
+                    return {**ticket, "notification": "answered_by_chief"}
+            except (OSError, ValueError, sqlite3.Error):
+                print("Chief unavailable. Leaving the decision with the user.", file=sys.stderr)
+            if (current := self.status(uid))["answer"] is not None:
+                return {**ticket, "notification": current["notification"]}
         self.record(root.name, sid, "decision", question)
         notification = "not_configured"
         if self.notifications and self.notifications.manual:
@@ -371,7 +401,7 @@ class Decisions:
                 notification = "failed"
         with database() as db:
             db.execute("UPDATE decisions SET notification=? WHERE id=?", (notification, uid))
-        return {"id": uid, "session_id": sid, "token": token, "notification": notification}
+        return {**ticket, "notification": notification}
 
     def allowed(self, row: sqlite3.Row) -> bool:
         root = Path(row["root"])
@@ -380,7 +410,7 @@ class Decisions:
         )
 
     def find(self, db: sqlite3.Connection, uid: str) -> sqlite3.Row:
-        row = db.execute("SELECT * FROM decisions WHERE id=?", (uid,)).fetchone()
+        row = db.execute(WITH_SOURCE + " WHERE id=?", (uid,)).fetchone()
         if not row or not self.allowed(row):
             raise ValueError("No matching decision in the selected projects.")
         return row
@@ -395,7 +425,7 @@ class Decisions:
                 f"SELECT count(*) FROM decisions WHERE {where}", (*roots, include_read)
             ).fetchone()[0]
             rows = db.execute(
-                f"SELECT * FROM decisions WHERE {where} ORDER BY created,rowid LIMIT ? OFFSET ?",
+                WITH_SOURCE + f" WHERE {where} ORDER BY created,decisions.rowid LIMIT ? OFFSET ?",
                 (*roots, include_read, limit, offset),
             )
             return {"decisions": [describe(row) for row in rows], "count": count}
@@ -410,14 +440,43 @@ class Decisions:
                 (Path(row["root"]).name, row["session"]) for row in rows if self.allowed(row)
             }
 
-    def answer(self, uid: str, answer: str) -> dict[str, Any]:
-        validate_prompt(answer)
+    def answer(self, uid: str, answer: str | None, override_chief: bool = False) -> dict[str, Any]:
+        if answer is not None:
+            validate_prompt(answer)
+        elif not override_chief:
+            raise ValueError("Supply the user's answer.")
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
             row = self.find(db, uid)
-            if row["answer"] is None:
+            if override_chief:
+                if row["chief_answer"] is None or row["overridden"] is not None:
+                    raise ValueError("Only a current chief answer can be overridden.")
+                receipt = (
+                    "read" if row["acknowledged"] else "delivered" if row["delivered"] else "queued"
+                )
+                now = time.time()
                 db.execute(
-                    "UPDATE decisions SET answer=?, answered=? WHERE id=?",
+                    "UPDATE chief_answers SET overridden=?,prior_receipt=? WHERE id=?",
+                    (now, receipt, uid),
+                )
+                db.execute(
+                    """UPDATE decisions SET answer=?,answered=?,delivered=NULL,acknowledged=NULL,
+                       notification='overridden' WHERE id=?""",
+                    (answer, now if answer else None, uid),
+                )
+                self.event(
+                    db,
+                    row["root"],
+                    row["session"],
+                    "overridden",
+                    "Chief answer withdrawn" if answer is None else "Chief answer replaced",
+                )
+                row = self.find(db, uid)
+            elif row["answer"] is None:
+                db.execute(
+                    """UPDATE decisions SET answer=?, answered=?,
+                       notification=CASE WHEN notification='pending' THEN 'answered_by_user'
+                                         ELSE notification END WHERE id=?""",
                     (answer, time.time(), uid),
                 )
                 row = self.find(db, uid)
@@ -431,6 +490,8 @@ class Decisions:
 
     def pickup(self, uid: str, token: str, acknowledge: bool) -> dict[str, Any]:
         with database() as db:
+            # An override must not inherit the previous answer's delivery or acknowledgement.
+            db.execute("BEGIN IMMEDIATE")
             row = self.find(db, uid)
             if not secrets.compare_digest(row["token"].encode(), token.encode()):
                 raise ValueError("Invalid decision pickup token.")

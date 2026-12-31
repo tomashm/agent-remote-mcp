@@ -71,9 +71,9 @@ These tools require control access. See the [agent instruction template and loca
 | `wait_for_events` | Follow decisions, reminders, receipts and monitored turns across projects. Start with the briefing’s `event_cursor` and reuse each returned `cursor`. |
 | `follow_up` | On request, use a briefing item's `id` to wake a queued cmux message, resume an overdue decision or dismiss a verified reminder. |
 | `ask_helper` | Ask another idle agent in the same project to inspect a stuck terminal. Optional when [helpers](spawn.md#delivery-fallbacks) are enabled. |
-| `request_decision` | Ask a question from your exact session, save it and trigger the configured alert. |
+| `request_decision` | Ask from your exact session. A [delegated yes](coordination.md#delegated-answers) skips the configured alert. |
 | `list_decisions` | Get outstanding questions and delivery status, oldest first. Set `include_read` for history. |
-| `answer_decision` | Record the user's answer once by decision ID and check for a receipt. |
+| `answer_decision` | Record the user's answer by decision ID. Use `override_chief=true` to [correct a chief answer](decisions.md#correct-a-chief-answer) on request. |
 | `wait_for_decision` | Retrieve an answer with the requester's private token, then acknowledge it. |
 
 ## Slash commands

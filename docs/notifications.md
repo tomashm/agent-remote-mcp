@@ -67,11 +67,21 @@ include_summary = true
 
 Use `include_summary = false` for timing and kind only, or `retention_days = 0` to disable this history. Expired entries in selected projects are removed when history is read. This setting leaves decision records and alert delivery unchanged.
 
+## Live session status
+
+The control server polls the configured projects even without a notifier. `what_needs_me` also checks on demand. `session_counts` covers the full roster. Page `sessions` and `items` with the same offset and limit, using `session_count` and `count` respectively.
+
+- `waiting_for_user` includes open decisions, permissions, live menus, verified drafts and local authentication. Check `items` for the reason, available choices and `age_seconds`. Inferred waits start at first observation. The server stores a fingerprint and timestamps to recognize the same prompt across restarts.
+- `working` and `finished` refer to the current turn. A finished turn can have an unrelated outstanding delivery.
+- `blocked` includes failures, suspended processes and sessions without reliable activity evidence. Check the reason and discovery warnings before reporting that all work has stopped.
+
+A helper marked `observation_only` never inherits the parent terminal. The server checks available provider logs and local process state. An explicit Touch ID prompt or a verified authentication helper can require local presence. An SSH process alone proves no such wait. System dialogs without a signal tied to the session can go undetected. Use a [decision](tools.md) with `needs_local_presence=true` when possible. The monitor never approves a prompt.
+
 ## Attention alerts
 
 Set `notify_on_attention = true` above the first `[[notifiers]]` in the private file. Enable `allow_manual` on one command. This setting defaults to false. The command receives the project, the session title when available and a reason such as a terminal choice or a failed delivery. It never copies a terminal screen or draft. Decision requests still send their own question immediately.
 
-The default check interval is about 30 seconds. Two consecutive scans must see the same session waiting for input. Failed deliveries and overdue answers, sends or launches also trigger a reminder. The grace period for missing receipts is 60 seconds. Messages queued behind a working agent stay quiet until the agent is free. New items share one alert per check. The server remembers alerts across restarts for up to seven days and retries a failed command on the next check.
+Set `attention_delay_seconds` above the first notifier to choose the wait before a push. The default is 60 seconds. Terminal prompts must survive two scans. Open decisions and permission requests keep their immediate notifications and get one reminder if still open after the delay. A native notification route takes precedence. Set the delay to zero for two-scan terminal alerts without extra decision or permission reminders. Failed deliveries and overdue answers, sends or launches also trigger a reminder. The grace period for missing receipts is 60 seconds. Messages queued behind a working agent stay quiet until the agent is free. New items share one alert per check. The server remembers alerts across restarts for up to seven days and retries a failed command on the next check.
 
 Keep `notify_on_input = false` to omit reply excerpts from automatic input reminders. If enabled, the existing session alerts with excerpts take priority for terminal input.
 
@@ -89,7 +99,7 @@ auto_wake = true
 - Automatic recovery checks the original queued message, sender, project and terminal. It can nudge an idle agent twice in the first day, starting after 15 seconds with at least 45 seconds between attempts on a terminal. It never resends the task or chooses a menu item. A draft, decision or uncertain identity blocks typing. Other adapters lack matching inbox receipts. Check their replies before retrying.
 - With [automatic follow-up](coordination.md#automatic-follow-up) enabled, the chief can also remind an idle agent to collect a saved decision. The same `auto_wake` switch covers both reminders. A pickup attempt gives the agent a minute to respond before an overdue alert.
 
-These options enable checks about every three seconds plus scan time. Unchanged idle screens are rechecked about every 30 seconds. Keep `notify_on_attention` enabled for stalled deliveries and terminal prompts. Ask for `what_needs_me` to see the age and reason for each unresolved delivery.
+Attention alerts enable checks about every three seconds plus scan time, including idle terminals. Keep `notify_on_attention` enabled for stalled deliveries and terminal prompts. Ask for `what_needs_me` to see the age and reason for each unresolved delivery.
 
 ### During a conversation
 

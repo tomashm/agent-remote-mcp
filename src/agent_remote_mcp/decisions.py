@@ -76,6 +76,9 @@ def database() -> Generator[sqlite3.Connection]:
             seq INTEGER PRIMARY KEY AUTOINCREMENT, root TEXT NOT NULL, session TEXT NOT NULL,
             created REAL NOT NULL, kind TEXT NOT NULL, summary TEXT, message_id TEXT,
             push_after REAL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS input_waits(
+            root TEXT, session TEXT, fingerprint TEXT, since REAL, seen REAL,
+            PRIMARY KEY(root,session))""")
         db.execute("""CREATE TABLE IF NOT EXISTS working(
             root TEXT NOT NULL, session TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(root,session))""")
         db.execute("""CREATE TABLE IF NOT EXISTS permissions(

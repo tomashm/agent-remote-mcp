@@ -11,8 +11,8 @@ from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
-from . import hooks, transcripts
-from .backend import AGENTS, project_root, timestamp, uuid
+from . import hooks, transcripts, waiting
+from .backend import AGENTS, Live, project_root, timestamp, uuid
 from .decisions import Decisions, database
 
 CLOSE = {"PostToolUse", "PostToolUseFailure", "Stop", "UserPromptSubmit", "SessionEnd", "Interrupt"}
@@ -190,18 +190,25 @@ class Feed:
             # requests persisted by an earlier server process.
             candidates = {
                 (row["root"], row["session"]): (row["created"], "PermissionRequest", row["action"])
-                for row in db.execute(
-                    "SELECT * FROM permissions WHERE closed IS NULL AND session LIKE 'claude/%'"
-                )
+                for row in db.execute("SELECT * FROM permissions WHERE closed IS NULL")
                 if self.inbox.allowed(row)
             }
             matched = {}
             for (path, sid), (when, event, what) in (candidates | changes).items():
-                if event == "PermissionRequest" and sid.startswith("claude/"):
-                    resolved = resolved_at(sid.split("/")[1], when, what, Path(path), roots)
-                    if resolved:
-                        matched[path, sid] = when
-                        changes[path, sid] = (resolved, "PostToolUse", what)
+                if event != "PermissionRequest":
+                    continue
+                agent, _, uid = sid.partition("/")
+                resolved = None
+                if agent == "claude":
+                    resolved = resolved_at(uid, when, what, Path(path), roots)
+                elif agent == "codex":
+                    session = Live("codex", uid, Path(path), "", "unknown", timestamp(when))
+                    log = waiting.evidence(session, Path(path), roots)
+                    if log.state in ("idle", "interrupted") and log.at > when:
+                        resolved = log.at
+                if resolved:
+                    matched[path, sid] = when
+                    changes[path, sid] = (resolved, "PostToolUse", what)
             if changes:
                 db.execute("BEGIN IMMEDIATE")
             for (path, sid), (when, event, what) in changes.items():

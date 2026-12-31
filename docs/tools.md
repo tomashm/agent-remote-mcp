@@ -65,7 +65,7 @@ These tools require control access. See the [agent instruction template and loca
 
 | Tool | Purpose |
 | --- | --- |
-| `what_needs_me` | Start a spoken briefing. Check `count`, `chief_mode` and warnings. Page with `offset` and `limit`. When enabled, `recent_handoffs` tracks [Claude reviews](hooks.md#review-a-declined-command-on-a-phone). |
+| `what_needs_me` | Start a spoken briefing. Check `count`, `chief_mode`, warnings and the [live session status](notifications.md#live-session-status). Page items and sessions with `offset` and `limit`. When enabled, `recent_handoffs` tracks [Claude reviews](hooks.md#review-a-declined-command-on-a-phone). |
 | `chief_log` | Read the [optional coordinator's](coordination.md#optional-coordinator) daily summary and decisions, optionally by project. |
 | `ask_chief` | Ask for advice based on today's recorded events. Requires an active coordinator. |
 | `wait_for_events` | Follow decisions, reminders, receipts and monitored turns across projects. Start with the briefing’s `event_cursor` and reuse each returned `cursor`. |

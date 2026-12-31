@@ -66,6 +66,7 @@ class Config(BaseModel, extra="forbid"):
     enabled: bool = True
     notify_on_input: bool = False
     notify_on_attention: StrictBool = False
+    attention_delay_seconds: int = Field(default=60, ge=0, le=86400, strict=True)
     notify_on_failure: StrictBool | None = None
     # Older configurations still enable event tracking, never success pushes.
     notify_on_completion: StrictBool = False
@@ -358,6 +359,7 @@ class Notifications:
         ):
             active = (
                 self.config.failure_alerts
+                or self.config.notify_on_attention
                 or self.config.notify_on_delivery
                 or self.config.auto_wake
             )

@@ -4,16 +4,20 @@ import json
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import cmux, herdr, monitor
+from . import cmux, herdr, monitor, waiting
 from .backend import AGENTS, Live, NotIdle, choice_visible, startup_prompt, timestamp
 from .decisions import ACK_TIMEOUT, Decisions, database
 from .notifications import batch_message, subject
 from .sessions import describe
+from .waiting import local_prompt
 
 
 def numbered_menu(view: str) -> dict:
@@ -54,11 +58,30 @@ def numbered_menu(view: str) -> dict:
 def blocker(session: Live, row: dict) -> dict:
     """A live menu can outlast an agent's busy flag. Omit drafts and general screen text."""
     waiting = row["state"] == "needs_input"
-    if session.terminal and row["has_screen"] and (waiting or row["state"] == "working"):
+    if session.terminal and row["has_screen"]:
         try:
             view = (cmux if session.terminal.adapter == "cmux" else herdr).screen(session)
-            if waiting or choice_visible(view):
-                return {"waiting_for": startup_prompt(view) or "agent input", **numbered_menu(view)}
+            if prompt := local_prompt(view):
+                return {"waiting_for": prompt, "needs_local_presence": True, "source": "terminal"}
+            if waiting or choice_visible(view) or re.search(r"(?i)\[y/n\]\s*$", view):
+                category = startup_prompt(view) or "agent input"
+                if choice_visible(view) and re.search(
+                    r"(?im)^\s*would you like to (?:run the following command|make the following edits)\?",
+                    view,
+                ):
+                    category = "permission confirmation"
+                return {
+                    "waiting_for": category,
+                    "source": "terminal",
+                    "needs_local_presence": category
+                    in {
+                        "permission confirmation",
+                        "workspace trust",
+                        "local confirmation",
+                        "sign-in",
+                    },
+                    **numbered_menu(view),
+                }
         except (OSError, ValueError):
             pass
     return {"waiting_for": "agent input"} if waiting else {}
@@ -69,6 +92,8 @@ def attention_line(item: dict) -> str:
     match item["kind"]:
         case "input":
             reason = "Needs " + item["waiting_for"]
+        case "permission":
+            reason = "Permission still pending"
         case "decision":
             reason = "Decision needed" if item["status"] == "open" else "Answer unconfirmed"
             reason += " · " + " ".join(item["question"].split())[:100]
@@ -79,6 +104,8 @@ def attention_line(item: dict) -> str:
                 "failed": "Message delivery failed",
                 "queued": "Message still queued",
             }.get(item["status"], "Message delivery unconfirmed")
+    if item.get("age_seconds"):
+        reason += f" ({item['age_seconds']}s)"
     return subject(item["project"], item.get("title") or "Agent") + " · " + reason
 
 
@@ -90,7 +117,7 @@ class Attention:
         self.proactive: Callable[[], set[str]] | None = None
         self.blocked: set[tuple[str, str]] = set()
         self.screen_helpers: tuple[str, ...] = ()
-        self.idle_checks: dict[tuple[Path, str], tuple[str | None, float]] = {}
+        self.scan_lock = threading.Lock()
 
     def started(self, result: dict) -> dict:
         """Remember fast managed turns even if they finish before the first scan."""
@@ -492,6 +519,10 @@ class Attention:
         return items
 
     def snapshot(self, sent: set[str] | None = None) -> dict[str, Any]:
+        with self.scan_lock:
+            return self._snapshot(sent)
+
+    def _snapshot(self, sent: set[str] | None) -> dict[str, Any]:
         # Only the local monitor may wake an agent. A voice briefing never types.
         started = time.time()
         alerts = self.inbox.notifications if sent is not None else None
@@ -504,6 +535,9 @@ class Attention:
         permissions = self.inbox.feed.current()
         items = list(permissions.values())
         for question in questions:
+            if question["status"] in ("queued", "delivered"):
+                # An answer awaiting its normal receipt needs no further human action.
+                continue
             # The briefing omits answers, long context and all pickup credentials.
             item = {k: v for k, v in question.items() if k not in {"answer", "details"}}
             item["kind"] = "decision"
@@ -519,35 +553,84 @@ class Attention:
             items.append(item)
         pending = {(q["project"], q["session_id"]) for q in questions if q["status"] == "open"}
         pending.update(permissions)
-        pickups = {item["session_id"] for item in items if item.get("next") == "resume_decision"}
         observed = {}
         states = {}
-        now = time.monotonic()
-        idle_checks = {}
-        for session, root in live.values():
+        rows = {}
+        processes = waiting.Processes()
+        known = {(root.name, s.id) for s, root in live.values()}
+        direct = self.backend.direct.list_sessions(False)
+        known.update((j["project"], j["id"]) for j in direct)
+        participants = waiting.helpers(self.inbox, known, processes)
+        probes = [*live.values(), *participants]
+        owners: dict[int, int] = {}
+        for probe, _ in probes:
+            if probe.pid:
+                owners[probe.pid] = owners.get(probe.pid, 0) + 1
+
+        def inspect(entry: tuple[Live, Path]):
+            session, root = entry
+            log = waiting.evidence(session, root, self.backend.roots)
+            # A structured request already identifies the blocker. Leave its composer private.
             if (root.name, session.id) in pending:
-                states[str(root), session.id] = "needs_input"
-                continue
-            # Revisit unchanged idle terminals on the slower screen scan. Busy,
-            # newly idle and previously blocked agents always get a fresh check.
-            key = (root, session.id)
-            if (
-                alerts
-                and session.updated
-                and session.state == "idle"
-                and key in self.idle_checks
-                and session.id not in pickups
-            ):
-                updated, checked = self.idle_checks[key]
-                if updated == session.updated and now - checked < 30:
-                    idle_checks[key] = (updated, checked)
-                    continue
-            status = describe(session, root)
-            reason = blocker(session, status)
-            if not reason and session.state == "idle":
-                idle_checks[key] = (session.updated, now)
-            states[str(root), session.id] = "needs_input" if reason else status["state"]
-            observed[(root.name, session.id)] = reason.get("question") or reason.get("waiting_for")
+                return "needs_input", {}, log, True
+            try:
+                status = describe(session, root) if session.terminal else session.summary(root)
+                reason: dict = blocker(session, status)
+                if not reason and status["state"] != "working" and waiting.draft(session):
+                    reason = {
+                        "waiting_for": "draft",
+                        "needs_local_presence": True,
+                        "source": "terminal",
+                    }
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return "unknown", {}, log, False
+            return status["state"], reason, log, True
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            results = list(pool.map(inspect, probes))
+        for (session, root), (native, reason, log, ok) in zip(probes, results, strict=True):
+            key = (root.name, session.id)
+            observer = key not in known
+            if not ok:
+                warnings.append("Could not inspect an agent terminal.")
+            if not reason or reason.get("waiting_for") == "agent input":
+                # Shared process ancestry cannot identify which of its threads is prompting.
+                target = (
+                    replace(session, pid=None)
+                    if session.pid and owners[session.pid] > 1
+                    else session
+                )
+                reason = waiting.local_reason(target, log, processes) or reason
+            if key in pending and reason.get("waiting_for") not in {
+                "Touch ID",
+                "security key",
+                "local authentication",
+            }:
+                reason = {}
+            if reason.get("waiting_for") == "agent input":
+                if log.state in ("idle", "interrupted") and log.at >= waiting.seconds(
+                    session.updated
+                ):
+                    native, reason = log.state, {}
+                elif observer and time.time() - waiting.seconds(session.updated) > 120:
+                    native, reason = "unknown", {}
+            state, why = waiting.classify(
+                replace(session, state=native), log, processes, reason, observer=observer
+            )
+            rows[key] = {
+                "project": root.name,
+                "session_id": session.id,
+                "state": state,
+                "reason": why,
+                "observation_only": observer,
+            }
+            if not observer:
+                states[str(root), session.id] = (
+                    "needs_input" if reason or key in pending else native
+                )
+            observed[key] = (
+                str(reason.get("question") or reason.get("waiting_for")) if reason else None
+            )
             if reason:
                 items.append(
                     {
@@ -558,12 +641,53 @@ class Attention:
                         "next": "inspect session, preserve local approvals",
                     }
                 )
-        if alerts:
-            self.idle_checks = idle_checks
+        with self.backend.direct.lock:
+            running = {
+                j.id: Live(
+                    j.agent,
+                    j.conversation or "",
+                    j.root,
+                    j.title,
+                    j.state,
+                    j.updated,
+                    pid=j.process.pid,
+                )
+                for j in self.backend.direct.jobs.values()
+                if j.process
+            }
+        for job in direct:
+            project, sid, state = job["project"], job["id"], job["state"]
+            local = {}
+            if sid in running and state == "working":
+                managed = running[sid]
+                log = waiting.evidence(managed, managed.cwd, self.backend.roots)
+                local = waiting.local_reason(managed, log, processes)
+            if (state == "needs_input" or local) and (project, sid) not in pending:
+                items.append(
+                    {
+                        "kind": "input",
+                        "project": project,
+                        "session_id": sid,
+                        "waiting_for": "agent input",
+                        **local,
+                        "next": "inspect session",
+                    }
+                )
+            rows[project, sid] = {
+                "project": project,
+                "session_id": sid,
+                "state": {"idle": "finished", "working": "working"}.get(state, "blocked"),
+                "reason": state,
+                "observation_only": False,
+            }
+        waiting.age_waits(
+            self.backend.roots, items, {(str(self.backend.roots[p]), sid) for p, sid in rows}
+        )
+        overview = waiting.roster(rows, items)
         titles = {}
         if (alerts and alerts.config.failure_alerts) or (sent is not None and self.inbox.wake):
             titles = {(str(root), session.id): session.title for session, root in live.values()}
-            for job in self.backend.direct.list_sessions(False):
+            for job in direct:
                 root = self.backend.roots[job["project"]]
                 states[str(root), job["id"]] = job["state"]
                 titles[str(root), job["id"]] = job["title"]
@@ -623,11 +747,20 @@ class Attention:
             recent.append({"project": project, "session_id": sid, "title": title, **event})
             if len(recent) == 5:
                 break
+        items.sort(
+            key=lambda i: (
+                i["kind"] != "permission",
+                i["kind"] != "decision" or i.get("status") != "open",
+                i["kind"] != "input",
+                -i.get("age_seconds", 0),
+            )
+        )
         return {
             "items": items,
             "count": len(items),
             "warnings": warnings,
             "recent_attention": recent,
+            **overview,
             "event_cursor": cursor,
         }
 
@@ -647,12 +780,50 @@ class Attention:
                 continue
             root = str(self.backend.roots[item["project"]])
             if item["kind"] == "input":
-                if not alerts.config.notify_on_input:
-                    key = (root, "input:" + item["session_id"])
+                if (
+                    not alerts.config.notify_on_input
+                    or item.get("observation_only")
+                    or item.get("source") in ("process", "transcript")
+                    or item["waiting_for"]
+                    in ("draft", "Touch ID", "security key", "local authentication")
+                ):
+                    key = (root, "input:" + item["session_id"] + ":" + item["created_at"])
                     blocked.add(key)
-                    candidates[key] = item
+                    if (
+                        item["age_seconds"] >= alerts.config.attention_delay_seconds
+                        or item["session_id"] in sent
+                    ):
+                        candidates[key] = item
                     if item["session_id"] in sent:
                         due.add(key)
+            elif (
+                alerts.config.attention_delay_seconds
+                and item.get("notification") == "command_completed"
+                and (item["kind"] == "permission" or item.get("status") == "open")
+                and item["age_seconds"] >= alerts.config.attention_delay_seconds
+            ):
+                if item["kind"] == "permission":
+                    with database() as db:
+                        if not db.execute(
+                            "SELECT 1 FROM permissions WHERE root=? AND session=? AND closed IS NULL AND attempted<=?",
+                            (
+                                root,
+                                item["session_id"],
+                                time.time() - alerts.config.attention_delay_seconds,
+                            ),
+                        ).fetchone():
+                            continue
+                key = (
+                    root,
+                    "reminder:"
+                    + item["session_id"]
+                    + ":"
+                    + item["created_at"]
+                    + ":"
+                    + item.get("id", ""),
+                )
+                due.add(key)
+                candidates[key] = item
             elif (
                 item.get("overdue")
                 or item.get("status") == "failed"

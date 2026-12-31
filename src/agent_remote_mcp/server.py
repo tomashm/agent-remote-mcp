@@ -547,6 +547,9 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         ):
             notifications.attention_check = attention.check
 
+    if not notifications or not notifications.attention_check:
+        tracker.poll_attention = attention.snapshot
+
     alert = ToolAnnotations(
         readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
     )
@@ -633,7 +636,10 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         limit: Annotated[int, Field(ge=1, le=100)] = 25,
     ) -> dict[str, Any]:
         """Start a voice briefing here. Report local permission questions and age first.
-        Never approve a permission prompt. Get decisions, blocked sessions and unresolved sends
+        Check session_counts and sessions for working, finished, waiting_for_user and blocked
+        agents. Some are observation_only. Page sessions with the same offset and limit using
+        session_count. Only report active waits as pending. Never approve a permission prompt.
+        Get decisions, blocked sessions and unresolved sends
         or launches. Use recent_attention to identify recent alerts, including resolved ones.
         Check count and warnings before saying nothing else is waiting. Use
         list_decisions for details. Report chief_today.answers and reasons separately from
@@ -645,6 +651,7 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         snapshot = await asyncio.to_thread(attention.snapshot)
         snapshot["items"].extend(await asyncio.to_thread(tracker.overdue))
         snapshot["count"] = len(snapshot["items"])
+        snapshot["sessions"] = snapshot["sessions"][offset : offset + limit]
         snapshot["items"] = snapshot["items"][offset : offset + limit]
         if declines:
             await asyncio.to_thread(declines.annotate, snapshot["items"])

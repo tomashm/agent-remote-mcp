@@ -80,7 +80,7 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
 
     def enable_alerts(self):
         command = Command(type="command", argv=["/bin/echo"], allow_manual=True)
-        config = Config(notifiers=[command], notify_on_attention=True)
+        config = Config(notifiers=[command], notify_on_attention=True, attention_delay_seconds=0)
         alerts = Notifications(self.hub, config)
         self.server = build_server(self.hub, notifications=alerts, decision_cli=CLI)
         return alerts

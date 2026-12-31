@@ -87,6 +87,7 @@ def unresolved(agent: dict) -> bool:
 class Missions:
     def __init__(self, backend: Sessions):
         self.backend = backend
+        self.poll_attention: Callable[[], dict] | None = None
         self.inbox: Decisions | None = None
         self.handoff_check: Callable[[], None] | None = None
         self.policy = private_config("missions", Policy) or Policy()
@@ -672,6 +673,8 @@ class Missions:
             try:
                 self.refresh()
                 self.check_deadlines()
+                if self.poll_attention:
+                    self.poll_attention()
             except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
                 print(
                     "Mission check failed. Will retry without relaunching.",

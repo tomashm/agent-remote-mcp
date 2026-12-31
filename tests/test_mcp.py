@@ -37,6 +37,7 @@ READ = {
 WRITE = {
     "ask_session",
     "send_message",
+    "steer_session",
     "spawn_agent",
     "interrupt_session",
     "follow_up",

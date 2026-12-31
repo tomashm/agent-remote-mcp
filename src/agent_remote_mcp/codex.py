@@ -11,7 +11,7 @@ from time import monotonic
 from websockets.exceptions import WebSocketException
 from websockets.sync.client import ClientConnection, unix_connect
 
-from .backend import Live, State, timestamp, uuid
+from .backend import DeliveryUnconfirmed, Live, State, timestamp, uuid
 from .local import run
 
 
@@ -129,6 +129,38 @@ def message(session: Live, text: str) -> dict:
         "delivery": "queued",
         "delivery_note": "Queued in Codex. Delivery is unconfirmed. Check the next reply before resending.",
     }
+
+
+def steer(session: Live, text: str) -> str:
+    """Pin the active turn. A concurrent stop must never turn this into a new task."""
+    with connect() as client:
+        turns = client.call(
+            "thread/turns/list", threadId=session.uid, limit=1, itemsView="notLoaded"
+        )["data"]
+        thread = client.call("thread/read", threadId=session.uid)["thread"]
+        if (
+            thread["id"] != session.uid
+            or Path(thread["cwd"]).resolve() != session.cwd
+            or state(thread["status"]) != "working"
+            or thread["status"].get("activeFlags") != []
+            or not turns
+            or turns[0]["status"] != "inProgress"
+            or not (turn := turns[0].get("id"))
+        ):
+            client.connection.close()
+            raise ValueError("No unblocked Codex turn to steer.")
+        try:
+            reply = client.call(
+                "turn/steer",
+                threadId=session.uid,
+                expectedTurnId=turn,
+                input=[{"type": "text", "text": text}],
+            )
+        except (ValueError, OSError, WebSocketException) as exc:
+            raise DeliveryUnconfirmed from exc
+    if reply.get("turnId") != turn:
+        raise DeliveryUnconfirmed
+    return turn
 
 
 def interrupt(session: Live) -> dict:

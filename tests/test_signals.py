@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from mcp.server.fastmcp.exceptions import ToolError
 
-from agent_remote_mcp import hooks
+from agent_remote_mcp import cmux, hooks, transcripts
 from agent_remote_mcp.backend import Live, Terminal, timestamp
 from agent_remote_mcp.decisions import database
 from agent_remote_mcp.notifications import Command, Config, Notifications
@@ -89,6 +89,73 @@ class PermissionTests(unittest.IsolatedAsyncioTestCase):
         assert isinstance(result, tuple)
         return result[1]
 
+    def write_event(self, age, kind, block, **extra):
+        folder = transcripts.base_path("claude") / "example"
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / (self.uid + ".jsonl")).open("a") as stream:
+            row = {
+                "type": kind,
+                "sessionId": self.uid,
+                "timestamp": timestamp(time.time() - age),
+                "cwd": str(self.root),
+                "message": {"role": kind, "content": [block]},
+                **extra,
+            }
+            print(json.dumps(row), file=stream)
+
+    async def test_matching_local_result_closes_without_stop_or_post_tool(self):
+        self.write_event(81, "assistant", {"type": "tool_use", "name": "Bash", "id": "call"})
+        self.emit()
+        self.alerts.check()
+        self.write_event(59, "user", {"type": "tool_result", "tool_use_id": "other"})
+        result = {"type": "tool_result", "tool_use_id": "call"}
+        self.write_event(57, "user", result, isSidechain=True)
+        self.write_event(56, "user", result, sessionId=str(uuid4()))
+        self.write_event(55, "user", result, cwd=str(self.root.parent))
+        self.assertTrue((await self.call("read_session", session_id=self.s.id))["permission"])
+        self.write_event(54, "user", result)
+        self.start()
+        self.assertFalse((await self.call("read_session", session_id=self.s.id))["permission"])
+        self.assertEqual((await self.call("list_sessions"))["sessions"][0]["state"], "idle")
+        self.assertFalse((await self.call("what_needs_me"))["items"])
+        self.emit(age=1)
+        self.assertTrue((await self.call("read_session", session_id=self.s.id))["permission"])
+
+    async def test_ambiguous_calls_remain_pending_until_end_turn(self):
+        for name in ("first", "second"):
+            self.write_event(81, "assistant", {"type": "tool_use", "name": "Bash", "id": name})
+        self.emit()
+        self.write_event(60, "user", {"type": "tool_result", "tool_use_id": "first"})
+        self.assertTrue((await self.call("what_needs_me"))["items"])
+        with (
+            patch.object(
+                cmux,
+                "input_state",
+                return_value={
+                    "agent": True,
+                    "state": "draft",
+                    "lifecycle": "needsInput",
+                    "waiting_on_human": True,
+                },
+            ),
+            patch.object(cmux, "run", return_value="───────\n❯ draft\n───────\nDone") as read,
+        ):
+            self.write_event(
+                30,
+                "assistant",
+                {},
+                message={"role": "assistant", "stop_reason": "end_turn", "content": []},
+            )
+            row = await self.call("read_session", session_id=self.s.id)
+            self.assertIsNone(row["permission"])
+            self.assertEqual(row["state"], "idle")
+            self.assertFalse(row["can_send"] or row["can_interrupt"])
+            self.assertFalse((await self.call("what_needs_me"))["items"])
+            read.return_value = "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"
+            self.assertEqual(
+                (await self.call("list_sessions"))["sessions"][0]["state"], "needs_input"
+            )
+
     async def test_authoritative_event_survives_draft_hook_completion_and_restart(self):
         self.emit()
         self.emit(phase="completed", age=20)
@@ -107,7 +174,11 @@ class PermissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(info["screen"])
         self.assertFalse(info["can_send"] or info["can_interrupt"])
         with patch.object(self.hub, "send") as send, patch.object(self.hub, "interrupt") as stop:
-            for name, extra in [("send_message", {"text": "ok"}), ("interrupt_session", {})]:
+            for name, extra in [
+                ("send_message", {"text": "ok"}),
+                ("steer_session", {"text": "ok"}),
+                ("interrupt_session", {}),
+            ]:
                 with self.assertRaises(ToolError):
                     await self.call(name, session_id=self.s.id, **extra)
             send.assert_not_called()

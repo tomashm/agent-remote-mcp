@@ -9,7 +9,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from . import SERVER_NAME, cmux, context, projects, side
+from . import SERVER_NAME, cmux, context, projects, side, steer
 from .attention import Attention
 from .backend import Agent, State, validate_prompt
 from .branding import server_icons
@@ -209,6 +209,8 @@ Use ask_session for questions, including questions about code. The server choose
 normal send for an idle agent or a private fork for a busy one. Keep fork decisions
 yourself unless the user asks to relay them. Never retry a failed question as a task.
 Use send_message for assignments, instructions, decisions and explicit slash commands.
+Use steer_session only for an explicit request to redirect a running turn immediately.
+Never escalate an uncertain send to steering. Never use it to answer a permission prompt.
 For fresh code inspection, ask an idle project agent or, when authorized, launch one
 with spawn_agent. A fork only knows saved history. You cannot browse files directly.
 Use list_missions to report launch progress and helpers together. Keep IDs silent.
@@ -847,6 +849,23 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
     ) -> Receipt:
         validate_prompt(text)
         return receipt(await asyncio.to_thread(attention.send, session_id, text))
+
+    @server.tool(
+        annotations=control,
+        description=(
+            "Redirect a working agent now. Only on explicit request, double-check the exact "
+            "session and use one short plain line. May background current work. No commands, "
+            "approvals or retries. Use send_message for normal tasks. Accepted means Codex "
+            "acknowledged the active turn. Recorded means a new matching user entry in the "
+            "agent transcript. Neither proves execution. If unknown, inspect before acting. "
+            "Do not announce the send or repeat the message. " + FOLLOW_THROUGH
+        ),
+    )
+    async def steer_session(
+        session_id: str,
+        text: Annotated[str, Field(min_length=1, max_length=500)],
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(steer.send, inbox, session_id, text)
 
     @server.tool(annotations=READ)
     async def list_missions(mission_id: DecisionID | None = None) -> dict[str, Any]:

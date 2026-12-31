@@ -9,7 +9,8 @@ from uuid import uuid4
 
 from websockets.sync.server import unix_serve
 
-from agent_remote_mcp import codex
+from agent_remote_mcp import codex, steer
+from agent_remote_mcp.decisions import Decisions
 from agent_remote_mcp.sessions import Sessions
 
 
@@ -60,9 +61,38 @@ class AppServerTests(unittest.TestCase):
                 "thread/read": {"thread": self.thread},
                 "thread/turns/list": {"data": [self.turn]},
                 "turn/interrupt": {},
+                "turn/steer": {"turnId": "turn-1"},
             }
             connection.send(json.dumps({"method": "notification", "params": {}}))
             connection.send(json.dumps({"id": method["id"], "result": results[method["method"]]}))
+
+    def test_steer_pins_the_in_progress_turn_and_never_queues(self):
+        inbox = Decisions(self.hub, None)
+        sid = "codex/" + self.uid
+        with patch("agent_remote_mcp.codex.run") as cli:
+            receipt = steer.send(inbox, sid, "Check the other file")
+            self.assertEqual(
+                receipt, {"session_id": sid, "delivery": "accepted", "turn_id": "turn-1"}
+            )
+            self.assertEqual(self.requests[-1]["method"], "turn/steer")
+            self.assertEqual(
+                self.requests[-1]["params"],
+                {
+                    "threadId": self.uid,
+                    "expectedTurnId": "turn-1",
+                    "input": [{"type": "text", "text": "Check the other file"}],
+                },
+            )
+            self.turn["id"] = "new-turn"
+            self.assertEqual(steer.send(inbox, sid, "Check again")["delivery"], "unknown")
+            self.turn["status"] = "completed"
+            with self.assertRaises(ValueError):
+                steer.send(inbox, sid, "Too late")
+            self.thread["status"] = {"type": "active", "activeFlags": ["waitingOnApproval"]}
+            with self.assertRaises(ValueError):
+                steer.send(inbox, sid, "yes")
+            self.assertEqual(sum(r["method"] == "turn/steer" for r in self.requests), 2)
+            cli.assert_not_called()
 
     def test_native_list_preview_queue_and_interrupt(self):
         rows, warnings = self.hub.list_sessions(True)

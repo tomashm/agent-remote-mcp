@@ -324,6 +324,7 @@ class AttentionTests(unittest.IsolatedAsyncioTestCase):
         self.enable_alerts()
         control = {
             "send_message",
+            "steer_session",
             "ask_session",
             "spawn_agent",
             "ask_helper",

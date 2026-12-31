@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
-from . import hooks
+from . import hooks, transcripts
 from .backend import AGENTS, project_root, timestamp, uuid
 from .decisions import Decisions, database
 
@@ -40,6 +40,51 @@ def decode_session(value: str) -> str:
     if not identity:
         raise ValueError
     return f"{provider}/{identity}"
+
+
+def resolved_at(
+    uid: str, created: float, what: str, root: Path, roots: dict[str, Path]
+) -> float | None:
+    """Claude permission hooks omit the call ID. Match a unique nearby call and its result."""
+    calls = set()
+    results = {}
+    for row in transcripts.claude_events(uid):
+        try:
+            when = datetime.fromisoformat(row["timestamp"]).timestamp()
+            if when < created - 5:
+                break
+            if project_root(roots, Path(row["cwd"]).resolve()) != root:
+                continue
+            message = row["message"]
+            if (
+                when > created
+                and row["type"] == "assistant"
+                and message.get("stop_reason") == "end_turn"
+            ):
+                return when
+            for block in message["content"]:
+                if not isinstance(block, dict):
+                    continue
+                if (
+                    row["type"] == "user"
+                    and block.get("type") == "tool_result"
+                    and when > created
+                    and block.get("tool_use_id")
+                ):
+                    results[block["tool_use_id"]] = when
+                if (
+                    row["type"] == "assistant"
+                    and block.get("type") == "tool_use"
+                    and block.get("id")
+                    and when <= created
+                    and action(block["name"]) == what
+                ):
+                    calls.add(block["id"])
+        except (KeyError, ValueError, TypeError, OverflowError, OSError):
+            continue
+    if len(calls) == 1:
+        return results.get(calls.pop())
+    return None
 
 
 class Feed:
@@ -141,6 +186,22 @@ class Feed:
                 changes[key] = (when, event, what)
         result = {}
         with database() as db:
+            # A terminal may omit PostToolUse. Reconcile before alerting, including
+            # requests persisted by an earlier server process.
+            candidates = {
+                (row["root"], row["session"]): (row["created"], "PermissionRequest", row["action"])
+                for row in db.execute(
+                    "SELECT * FROM permissions WHERE closed IS NULL AND session LIKE 'claude/%'"
+                )
+                if self.inbox.allowed(row)
+            }
+            matched = {}
+            for (path, sid), (when, event, what) in (candidates | changes).items():
+                if event == "PermissionRequest" and sid.startswith("claude/"):
+                    resolved = resolved_at(sid.split("/")[1], when, what, Path(path), roots)
+                    if resolved:
+                        matched[path, sid] = when
+                        changes[path, sid] = (resolved, "PostToolUse", what)
             if changes:
                 db.execute("BEGIN IMMEDIATE")
             for (path, sid), (when, event, what) in changes.items():
@@ -148,7 +209,7 @@ class Feed:
                     if db.execute(
                         """UPDATE permissions SET closed=?,alert=CASE WHEN alert='pending' THEN 'resolved_before_send' ELSE alert END
                         WHERE root=? AND session=? AND created<=? AND closed IS NULL RETURNING alert""",
-                        (when, path, sid, when),
+                        (when, path, sid, matched.get((path, sid), when)),
                     ).fetchone():
                         print(
                             f"{timestamp()} permission resolved, no further alerts",

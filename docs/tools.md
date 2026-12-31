@@ -41,10 +41,23 @@ The server scans bounded sections of live Claude Code, Codex and agy logs. It ca
 | `list_missions` | Check durable start receipts, registrations and observed helpers, optionally filtered by `mission_id`. |
 | `ask_session` | Ask for information. An idle agent gets the question directly. A busy agent answers on a disposable fork when supported. |
 | `send_message` | Assign work, relay a decision or send a [slash command](#slash-commands). Use the returned `message_id` with `wait_for_session` when available. An inconclusive send can start an [automatic screen helper](spawn.md#automatic-screen-helpers). |
+| `steer_session` | Send one immediate [correction](#steer-a-running-agent) to a working agent. Requires control access. |
 | `interrupt_session` | Request cancellation of a running turn. Check its subsequent state. |
 | `decline_permission` | Optionally [refuse a specific Codex prompt](hooks.md#decline-a-codex-request) through HTTP control with private confirmation. Cannot approve. |
 | `notify_when_done` | Request one [completion alert](notifications.md) by session ID or launch ID. Pass a `message_id` from `send_message` to follow a specific message. |
 | `notify_user` | Send an [immediate alert](notifications.md#immediate-alerts) with a short `message` and optional `title`. Supply `session_id` to [identify the source](notifications.md#find-the-source-of-an-alert). |
+
+## Steer a running agent
+
+Use `steer_session(session_id, text)` only when the user explicitly wants to redirect work now. For example, send “Keep the existing API and change the tests only.” Keep the correction on one line that fits in the prompt. A separate tool lets the client grant this permission independently. Ordinary `send_message` calls retain their queue behavior.
+
+- Claude Code in cmux or Herdr uses [Send now](https://code.claude.com/docs/en/changelog) with Ctrl+X then Ctrl+S. This can move running tools into the background.
+- A loaded Codex thread uses [turn/steer](https://developers.openai.com/codex/app-server/) with the expected turn ID, including when a terminal adapter is present.
+- agy in cmux or Herdr uses [Alt+M](https://antigravity.google/docs/cli/reference/) with default queue settings. Alternate submit reverses the configured behavior. Terminal steering requires default shortcuts. An Enter-based override could confirm a dialog.
+
+The server refuses known decisions, permission prompts and commands. Terminal delivery requires a verified empty prompt and a local transcript. It checks the target and pasted text again before sending the shortcut. No Enter, automatic retry or fallback to the ordinary queue is used.
+
+`accepted` means Codex acknowledged the specific turn. `recorded` means the agent wrote the exact correction as a new user entry. Neither confirms the agent followed the correction. For `unknown`, inspect the session and draft before taking further action. If the terminal changed after pasting, the text may still be there.
 
 ## Decision inbox
 

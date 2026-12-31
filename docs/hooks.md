@@ -8,6 +8,8 @@ Merge the relevant entries into your existing configuration. Use the absolute pa
 
 Control servers using cmux read permission events from the local cmux journal. Set `cmux_events = false` in the private `attention.toml` to disable that source. For native terminals or Herdr, use the provider's hooks. For example, configure `agent-remote hook claude` on `PermissionRequest`, `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd`. Use the corresponding agent name and supported events for other CLIs. A completion of the permission hook alone does not resolve the prompt.
 
+When a completion hook is missing, the server checks the recent local Claude Code transcript for a matching tool result or a later completed turn. Ambiguous calls stay pending until stronger evidence arrives. A finished turn and an ordinary prompt can clear a stale cmux waiting indicator. Controls stay disabled while cmux reports a dialog.
+
 `what_needs_me` and `read_session` show a safe question, action, age and local step. The question is a summary from a fixed list. Review the actual command on the computer. The server cannot grant permission. A manual decision is separate and never approves a permission prompt.
 
 With [attention alerts](notifications.md#attention-alerts) enabled, a confirmed permission event bypasses the two-scan screen check. A private database entry reserves the alert across restarts. A known failure can retry after a minute. An interrupted send stays marked `sending` because delivery is uncertain. Check the device before repeating it. Command success confirms local dispatch only. The log records dispatch, failure, disabled policy or resolution without command arguments.

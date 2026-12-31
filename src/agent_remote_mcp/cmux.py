@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import composer
+from . import composer, transcripts
 from .backend import (
     AGENTS,
     Agent,
@@ -456,6 +456,41 @@ def waiting(session: Live, info: dict) -> bool:
     return False
 
 
+def claude_composer(view: str) -> tuple[str, int] | None:
+    """A plain one-line composer sits between two rules below the conversation."""
+    lines = view.rstrip().splitlines()
+    for i in range(len(lines) - 2, 0, -1):
+        if lines[i].lstrip().startswith("❯"):
+            border = lines[i - 1].strip()
+            if (
+                border.startswith("──")
+                and lines[i + 1].strip().startswith("──")
+                and not choice_visible(view)
+                and not re.search(
+                    r"(?i)esc to (cancel|decline)|enter to (confirm|select)", " ".join(lines[i:])
+                )
+            ):
+                return lines[i].lstrip()[1:].strip(), len(border)
+            return None
+    return None
+
+
+def finished_claude(session: Live, info: dict) -> bool:
+    """A stale lifecycle can survive Stop. Never restore controls on that evidence."""
+    if (
+        session.agent != "claude"
+        or info.get("lifecycle") != "needsInput"
+        or info.get("state") not in ("draft", "empty")
+    ):
+        return False
+    last = next(transcripts.claude_events(session.uid), None)
+    if not last or last["type"] != "assistant" or last["message"].get("stop_reason") != "end_turn":
+        return False
+    with suppress(OSError, ValueError):
+        return claude_composer(run("cmux", "read-screen", "--surface", target(session))) is not None
+    return False
+
+
 def capabilities(session: Live, summary: dict) -> None:
     """A registered process can outlive the agent in the foreground."""
     try:
@@ -468,7 +503,11 @@ def capabilities(session: Live, summary: dict) -> None:
             summary.update(can_send=False, can_interrupt=False)
         return
     if waiting(session, info):
-        summary.update(state="needs_input", can_send=False, can_interrupt=False)
+        summary.update(
+            state="idle" if finished_claude(session, info) else "needs_input",
+            can_send=False,
+            can_interrupt=False,
+        )
     elif not session.loaded and (
         not info.get("agent")
         or info.get("lifecycle") != "running"

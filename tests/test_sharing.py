@@ -264,7 +264,8 @@ class SharingTests(unittest.TestCase):
                     )
                     self.assertEqual(result.headers["cache-control"], "no-store")
                     names = {t["name"] for t in result.json()["result"]["tools"]}
-                    self.assertEqual(len(names), 4 if access is Access.READ else 19)
+                    self.assertEqual(len(names), 4 if access is Access.READ else 20)
+                    self.assertEqual("steer_session" in names, access is Access.CONTROL)
                     self.assertEqual("list_missions" in names, access is not Access.READ)
                     return json.loads((self.project / "args").read_text())
                 time.sleep(0.03)
@@ -564,6 +565,7 @@ print(json.dumps(result))
         for name in (
             "ask_session",
             "send_message",
+            "steer_session",
             "spawn_agent",
             "interrupt_session",
             "answer_decision",

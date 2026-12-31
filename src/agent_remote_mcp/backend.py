@@ -179,6 +179,8 @@ class Live:
     pid: int | None = None
     terminal: Terminal | None = None
     loaded: bool = False
+    # Creation time of a verified interactive Codex log with a started turn.
+    codex_started: float | None = None
 
     @property
     def id(self) -> str:

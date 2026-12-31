@@ -109,6 +109,8 @@ def merge_reports(rows: list[Live], roots: dict[str, Path] | None) -> Live | Non
     return replace(
         session,
         terminal=terminal.terminal,
+        codex_started=terminal.codex_started,
+        pid=session.pid or terminal.pid,
         transcript=terminal.transcript or session.transcript,
         title=terminal.title or session.title,
         state=state,

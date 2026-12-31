@@ -1,6 +1,7 @@
 """MCP tools shared by the local and HTTP transports."""
 
 import asyncio
+import re
 from datetime import date
 from typing import Annotated, Any, Literal
 
@@ -272,6 +273,12 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         ),
     )
 
+    async def canonical(session_id: str) -> str:
+        # Resolve receipts before checking permissions, decisions or message ownership.
+        if inbox and re.fullmatch(r"[0-9a-f]{24}", session_id):
+            return await asyncio.to_thread(tracker.launch_session, session_id)
+        return session_id
+
     def permissions(row: dict, pending: set[tuple[str, str]]) -> dict:
         if row.get("permission"):
             row.update(
@@ -359,6 +366,7 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         include_screen: bool = False,
         message_id: MessageID | None = None,
     ) -> Details:
+        session_id = await canonical(session_id)
         try:
             result = await asyncio.to_thread(
                 backend.read, session_id, replies, include_screen, message_id
@@ -409,6 +417,8 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         message_id: MessageID | None = None,
         timeout_seconds: Annotated[int, Field(ge=1, le=50)] = 30,
     ) -> WaitResult:
+        session_id = await canonical(session_id)
+
         async def poll() -> Details:
             nonlocal message_id
             result = await asyncio.to_thread(
@@ -553,7 +563,9 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         async def notify_when_done(
             session_id: str, message_id: MessageID | None = None
         ) -> dict[str, Any]:
-            return await asyncio.to_thread(notifications.watch, session_id, message_id)
+            return await asyncio.to_thread(
+                notifications.watch, await canonical(session_id), message_id
+            )
 
         if notifications.manual:
 
@@ -681,6 +693,7 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         timeout_seconds: Annotated[int, Field(ge=1, le=45)] = 35,
     ) -> dict[str, Any]:
         validate_prompt(question)
+        session_id = await canonical(session_id)
         result = await asyncio.to_thread(attention.question, session_id, question)
         if result is not None:
             return {"route": "session", **receipt(result).model_dump(exclude_none=True)}
@@ -848,7 +861,7 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         text: Annotated[str, Field(min_length=1, max_length=8000)],
     ) -> Receipt:
         validate_prompt(text)
-        return receipt(await asyncio.to_thread(attention.send, session_id, text))
+        return receipt(await asyncio.to_thread(attention.send, await canonical(session_id), text))
 
     @server.tool(
         annotations=control,
@@ -865,7 +878,7 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         session_id: str,
         text: Annotated[str, Field(min_length=1, max_length=500)],
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(steer.send, inbox, session_id, text)
+        return await asyncio.to_thread(steer.send, inbox, await canonical(session_id), text)
 
     @server.tool(annotations=READ)
     async def list_missions(mission_id: DecisionID | None = None) -> dict[str, Any]:
@@ -947,6 +960,7 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
     async def interrupt_session(session_id: str) -> dict[str, Any]:
         """Stop a running turn when can_interrupt is true. Before interrupting, double-check
         that the user wants to stop this exact session's current turn. Check state afterward."""
+        session_id = await canonical(session_id)
         if any(sid == session_id for _, sid in await asyncio.to_thread(inbox.feed.current)):
             raise ValueError("Review the permission request locally.")
         return await asyncio.to_thread(backend.interrupt, session_id)

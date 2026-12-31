@@ -268,6 +268,17 @@ class Missions:
             and p.resolve() == p
         ]
 
+    def launch_session(self, start: str) -> str:
+        """A provisional launch ID can only name its original, still-bound session."""
+        with database() as db:
+            row = db.execute("SELECT * FROM launches WHERE id=?", (start,)).fetchone()
+        if not row or row["status"] != "confirmed" or not row["session"] or not row["target"]:
+            raise ValueError("Unconfirmed launch. Check list_missions before continuing.")
+        session, root = self.backend.resolve(row["session"])
+        if not bound(row, session, root) or (row["pid"] and session.pid != row["pid"]):
+            raise ValueError("Launch terminal changed. Refresh list_missions.")
+        return session.id
+
     def observe(self, rows: list[sqlite3.Row]) -> None:
         """Read the multiplexer's passive feed, including background agents on one surface."""
         surfaces = {
@@ -330,7 +341,19 @@ class Missions:
             except (OSError, sqlite3.Error):
                 self.offsets = before
                 print("Incomplete mission observations. Will retry.", file=sys.stderr)
-            pending = [r for r in rows if r["status"] in ("starting", "registering")]
+            pending = [
+                r
+                for r in rows
+                if r["status"] in ("starting", "registering")
+                or (
+                    r["status"] == "failed"
+                    and r["submitted"] == "unconfirmed"
+                    and r["agent"] == "codex"
+                    and r["adapter"] == "cmux"
+                    and r["target"]
+                    and not r["session"]
+                )
+            ]
             live = self.backend.external()[0] if any(r["target"] for r in pending) else {}
             with database() as db:
                 cutoff = time.time() - 86400 * self.policy.retention_days
@@ -353,15 +376,44 @@ class Missions:
                             db.execute("DELETE FROM deadlines WHERE mission=?", (mission,))
                 for row in pending:
                     matches = [s for s, root in live.values() if bound(row, s, root)]
-                    if row["status"] == "registering" and len(matches) == 1:
+                    if row["status"] in ("registering", "failed") and len(matches) == 1:
                         agent = matches[0]
-                        db.execute(
-                            """UPDATE launches SET status='confirmed',session=?,state=?
-                            WHERE id=? AND status='registering'""",
-                            (agent.id, agent.state, row["id"]),
-                        )
-                        db.execute("DELETE FROM followups WHERE id=?", (row["id"],))
-                    elif time.time() - row["created"] >= self.policy.registration_seconds:
+                        started = agent.codex_started
+                        # A timed-out launch needs independent evidence of the original
+                        # turn. Never promote a participant based on a shared tab alone.
+                        if (
+                            started is not None
+                            and agent.pid
+                            and row["created"]
+                            <= started
+                            <= row["created"] + self.policy.registration_seconds
+                        ):
+                            submitted = "submitted"
+                        elif started is None and row["status"] == "registering":
+                            submitted = row["submitted"]
+                        else:
+                            submitted = None
+                        if (
+                            submitted
+                            and db.execute(
+                                """UPDATE launches SET status='confirmed',session=?,state=?,pid=?,submitted=?
+                            WHERE id=? AND status=? AND session IS NULL""",
+                                (
+                                    agent.id,
+                                    agent.state,
+                                    agent.pid,
+                                    submitted,
+                                    row["id"],
+                                    row["status"],
+                                ),
+                            ).rowcount
+                        ):
+                            db.execute("DELETE FROM followups WHERE id=?", (row["id"],))
+                            continue
+                    if (
+                        row["status"] != "failed"
+                        and time.time() - row["created"] >= self.policy.registration_seconds
+                    ):
                         db.execute(
                             """UPDATE launches SET status='failed' WHERE id=? AND status IN ('starting','registering')""",
                             (row["id"],),

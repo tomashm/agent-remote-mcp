@@ -2,8 +2,10 @@
 
 import json
 import os
+import stat
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import datetime
 from itertools import count
 from pathlib import Path
 from time import monotonic
@@ -13,6 +15,103 @@ from websockets.sync.client import ClientConnection, unix_connect
 
 from .backend import DeliveryUnconfirmed, Live, State, timestamp, uuid
 from .local import run
+from .transcripts import base_path
+
+
+def interactive_log(path: Path, pid: int) -> Live | None:
+    """A TUI process can have several helper logs open. Only its main CLI thread owns input."""
+    base = base_path("codex").resolve()
+    if (
+        not path.is_relative_to(base)
+        or path.resolve(strict=True) != path
+        or not path.match("rollout-*.jsonl")
+    ):
+        return None
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        header = json.loads(stream.readline(256 * 1024))
+        meta = header["payload"]
+        uid = uuid(meta["id"])
+        cwd = Path(meta["cwd"])
+        if (
+            header["type"] != "session_meta"
+            or meta.get("source") != "cli"
+            or meta.get("thread_source", "user") != "user"
+            or not uid
+            or meta.get("session_id", uid) != uid
+            or not path.name.endswith(f"-{uid}.jsonl")
+            or not cwd.is_absolute()
+        ):
+            return None
+        created = datetime.fromisoformat(meta["timestamp"]).timestamp()
+        first = stream.read(64 * 1024)
+        stream.seek(max(0, info.st_size - 256 * 1024))
+        recent = stream.read(256 * 1024)
+
+    def events(data: bytes):
+        for line in data.splitlines():
+            if b'"event_msg"' not in line:
+                continue
+            try:
+                item = json.loads(line)
+                if item["type"] == "event_msg":
+                    yield item["payload"]["type"]
+            except (ValueError, KeyError, TypeError):
+                continue
+
+    if "task_started" not in events(first):
+        return None
+    # Only the main log can mark this turn complete. A helper's Stop is independent.
+    status: State = "working"
+    for event in events(recent):
+        if event == "task_complete":
+            status = "idle"
+        elif event == "turn_aborted":
+            status = "interrupted"
+        elif event == "task_started":
+            status = "working"
+    return Live(
+        "codex",
+        uid,
+        cwd.resolve(),
+        "Codex",
+        status,
+        timestamp(info.st_mtime),
+        path,
+        pid=pid,
+        codex_started=created,
+    )
+
+
+def open_threads(pids: set[int]) -> dict[int, Live]:
+    """Join by open file descriptor, never by title, working directory or recency."""
+    if not pids:
+        return {}
+    output = run(
+        "lsof",
+        "-nP",
+        "-a",
+        "-p",
+        ",".join(map(str, sorted(pids))),
+        "-c",
+        "codex",
+        "-Fpn",
+        ok=(0, 1),
+    )
+    matches: dict[int, dict[str, Live]] = {}
+    pid = None
+    for line in output.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:]) if line[1:].isdigit() else None
+        elif pid in pids and line.startswith("n/") and line.endswith(".jsonl"):
+            try:
+                if row := interactive_log(Path(line[1:]), pid):
+                    matches.setdefault(pid, {})[row.id] = row
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                continue
+    return {pid: next(iter(rows.values())) for pid, rows in matches.items() if len(rows) == 1}
 
 
 def socket_path() -> Path:

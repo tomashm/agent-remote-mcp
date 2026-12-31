@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import composer, transcripts
+from . import codex, composer, transcripts
 from .backend import (
     AGENTS,
     Agent,
@@ -280,13 +280,48 @@ def resumed_agy_pid(row: dict, tty: str | None) -> int | None:
     return None
 
 
+def launched_codex(tabs: dict[str, tuple[dict, dict]]) -> dict[str, Live]:
+    """Initial commands may lack both a shell tty report and a cmux session record."""
+    marked = {
+        uuid(surface): ws["id"]
+        for surface, (ws, tab) in tabs.items()
+        if not tab.get("tty") and (marker := workspace_marker(ws.get("id"))) and marker.is_file()
+    }
+    if not marked:
+        return {}
+    candidates = {}
+    tree = cmux("top", "--all", "--json", "--id-format", "uuids")
+    for window in tree["windows"]:
+        for ws in window["workspaces"]:
+            for pane in ws["panes"]:
+                for tab in pane["surfaces"]:
+                    surface = uuid(tab["id"])
+                    if not surface or not same_uuid(ws["id"], marked.get(surface)):
+                        continue
+                    pids = set(tab.get("top_level_pids", [])) & set(
+                        tab.get("cmux_process_pids", [])
+                    )
+                    for pid in pids:
+                        if type(pid) is int and pid > 0:
+                            candidates.setdefault(surface, set()).add(pid)
+    threads = codex.open_threads({pid for group in candidates.values() for pid in group})
+    result = {}
+    for surface, group in candidates.items():
+        matches = group.intersection(threads)
+        if len(matches) == 1:
+            pid = matches.pop()
+            if sum(pid in pids for pids in candidates.values()) == 1:
+                result[surface] = threads[pid]
+    return result
+
+
 def active_rows() -> list[dict]:
     rows = cmux("sessions", "list", "--json", "--all")["sessions"]
     rows.sort(
         key=lambda s: (bool(s.get("active_for_surface")), s.get("started_at") or ""), reverse=True
     )
     tabs = {
-        tab["id"]: (ws, tab)
+        uuid(tab["id"]) or tab["id"]: (ws, tab)
         for ws in workspaces()
         for pane in ws["panes"]
         for tab in pane["surfaces"]
@@ -294,11 +329,20 @@ def active_rows() -> list[dict]:
     }
     found = {}
     for row in rows:
-        surface = row.get("surface_id")
+        surface = uuid(row.get("surface_id")) or row.get("surface_id")
         if surface not in tabs or surface in found:
             continue
         ws, tab = tabs[surface]
         tty = tab.get("tty")
+        if (
+            not tty
+            and row.get("agent") == "codex"
+            and row.get("active_for_surface") is False
+            and (marker := workspace_marker(ws.get("id")))
+            and marker.is_file()
+        ):
+            # A helper can be the only registry entry for a shell-less launch.
+            continue
         if not row.get("stored_pid_exists"):
             if row.get("stored_pid_exists") is not False or AGENTS.get(row.get("agent")) != "agy":
                 continue
@@ -308,20 +352,44 @@ def active_rows() -> list[dict]:
             row = {**row, "pid": pid}
         found[surface] = {
             **row,
+            "surface_id": tab["id"],
             "tty": tty,
             "workspace_id": ws.get("id"),
             "workspace": ws.get("title"),
             "title": tab.get("title"),
         }
+    with suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+        for surface, thread in launched_codex(tabs).items():
+            ws, tab = tabs[surface]
+            found[surface] = {
+                "thread": thread,
+                "surface_id": tab["id"],
+                "workspace_id": ws["id"],
+                "workspace": ws.get("title"),
+                "title": tab.get("title"),
+            }
     return list(found.values())
 
 
 def discover() -> list[Live]:
     results = []
     for row in active_rows():
+        surface = row["surface_id"]
+        if isinstance(thread := row.get("thread"), Live):
+            terminal = Terminal(
+                "cmux",
+                surface,
+                (row["workspace"] or "")[:100],
+                True,
+                same_uuid(surface, os.environ.get("CMUX_SURFACE_ID")),
+                workspace_id=uuid(row["workspace_id"]),
+            )
+            session = replace(thread, terminal=terminal, title=row["title"] or thread.title)
+            if foreground(session):
+                results.append(session)
+            continue
         agent = AGENTS.get(row.get("agent"))
         uid = uuid(row.get("session_id"))
-        surface = row["surface_id"]
         if not agent or not uid or not uuid(surface) or not row.get("cwd"):
             continue
         cwd = Path(row["cwd"]).expanduser()
@@ -427,6 +495,12 @@ def confirmed_agent(session: Live, info: dict) -> bool:
     # The cmux agent flag reports lifecycle tracking. Restored sessions may lack it.
     if info.get("agent"):
         return True
+    if session.codex_started is not None:
+        return bool(
+            session.terminal
+            and same_uuid(session.terminal.workspace_id, info.get("workspace_id"))
+            and foreground(session)
+        )
     return bool(
         info.get("agent") is False
         and session.terminal

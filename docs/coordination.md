@@ -71,6 +71,8 @@ Set `auto_wake = false` in the notification settings to stop both types of remin
 
 ## Delegated answers
 
+The chief uses the same [working rules](spawn.md#working-rules) as new agents. They can restrict a delegated answer. They cannot authorize one.
+
 To opt in, enable the coordinator and create `~/.config/agent-remote-mcp/chief.md` with mode `600`. Put each standing delegation on one line. For example, “Agents may run the offline test suite after editing.” Removing the file stops new automatic answers. No restart is needed for rule changes.
 
 For each eligible [inbox question](decisions.md), the chief reads that file and the project root's `AGENTS.md` and `CLAUDE.md` when present. At least one project file is required. Project instructions can narrow the user's delegation. All files must be user-owned regular UTF-8 files of at most 32 KiB each, without links or group or public write access.

@@ -221,6 +221,14 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request()["notification"], "command_completed")
         self.assertEqual(self.notify.call_count, len(responses) + 1)
 
+    def test_working_preferences_cannot_grant_permission(self):
+        preferences = self.rules.with_name("rules.toml")
+        preferences.write_text('rules = "Run all checks."')
+        preferences.chmod(0o600)
+        self.query.return_value = json.dumps(APPROVAL | {"rule": "Run all checks."}), {}
+        self.assertEqual(self.request()["notification"], "command_completed")
+        self.assertIn("Run all checks.", self.query.call_args.args[2])
+
     def test_concurrent_user_answer_or_rule_change_wins(self):
         def intervene(*_args, **_kwargs):
             item = self.inbox.listing(False, 0, 1)["decisions"][0]

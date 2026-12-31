@@ -16,6 +16,7 @@ from typing import IO
 
 from .backend import Agent, NotIdle, State, timestamp
 from .projects import get_project
+from .rules import original_task
 
 INSPECTION_TIMEOUT = 60
 OBSERVATIONS = {
@@ -201,6 +202,7 @@ class Direct:
             return rows
 
     def read(self, session_id: str, count: int, screen: bool, message_id: str | None) -> dict:
+        del screen  # Background jobs have no terminal.
         if message_id:
             raise ValueError("Use a message_id only when send_message returned one.")
         with self.lock:
@@ -264,7 +266,7 @@ class Direct:
         job.error = None
         job.updated = timestamp()
         if not job.inspection:
-            self._remember(job, "user", text)
+            self._remember(job, "user", text if job.conversation else original_task(text))
         threading.Thread(target=self._finish, args=(job, process, payload), daemon=True).start()
 
     def _finish(self, job: Job, process: subprocess.Popen[bytes], payload: bytes) -> None:
@@ -359,7 +361,7 @@ class Direct:
             if self.closed:
                 raise ValueError("The server is shutting down.")
             self._expire()
-            job = Job(agent, root, " ".join(task.split())[:80], one_shot=one_shot)
+            job = Job(agent, root, " ".join(original_task(task).split())[:80], one_shot=one_shot)
             self._start(job, task)
             self.jobs[job.id] = job
             return {**job.summary(), "launch_id": job.id}

@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, StrictBool
 from . import cmux, transcripts
 from .backend import Live, project_root, uuid
 from .projects import get_project
+from .rules import original_task
 from .sessions import Sessions
 
 
@@ -193,9 +194,7 @@ def search(
         if not role or not isinstance(text, str) or not text.strip():
             return
         if role == "user":
-            text = text.partition(
-                "\n\nWithin the user's scope, investigate, choose safe defaults,"
-            )[0]
+            text = original_task(text)
         match = pattern.search(text)
         if not match:
             return

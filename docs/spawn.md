@@ -22,6 +22,26 @@ In `missions.toml`, set `interrupt_grace_seconds` to control how late the server
 
 Use `list_missions` to compare the interruption attempts and follow-up observation with current activity. A request does not prove that work stopped. Check `what_needs_me` for remaining or uncertain work. With `notify_on_failure` or `notify_on_attention` enabled, unresolved work triggers a single summary through the configured notifiers. The receipt records the alert outcome. A crash during dispatch can leave the outcome unknown. The server never repeats an uncertain interrupt or notification.
 
+## Working rules
+
+Create `~/.config/agent-remote-mcp/rules.toml` with permissions `600`. Put one rule per line. Use project names from `list_projects` for optional additions.
+
+```toml
+rules = """
+Check the diff before committing.
+Report which tests ran.
+"""
+
+[projects]
+example = "Run the offline suite."
+```
+
+`spawn_agent` reads the file at launch and puts the rules before the task, including for one-shot agents. Follow-up messages stay unchanged. Keep the combined rules within 1,000 characters per project. Invalid settings stop the launch. Keep secrets out. Rules can appear in CLI arguments and transcripts and go to the model provider.
+
+The server skips lines already in the selected CLI's global instructions, ignoring differences in spacing and list markers. It checks `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` (or `AGENTS.override.md`) or `~/.gemini/GEMINI.md`. It never copies those files into the prompt.
+
+The isolated [coordinator](coordination.md#optional-coordinator) gets the same rules. Cross-project advice uses only the common rules. Only [`chief.md`](coordination.md#delegated-answers) can delegate a decision.
+
 ## Agent flags
 
 By default the server adds no extra arguments. To set per-agent flags, create `~/.config/agent-remote-mcp/spawn.toml` with permissions `600`. Restart `serve` or `stdio` after editing it. Read-only servers ignore this file.

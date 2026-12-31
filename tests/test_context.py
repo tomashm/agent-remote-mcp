@@ -111,6 +111,15 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["text"] for m in older["matches"]], ["Use green"])
         self.assertNotIn("private", json.dumps(await self.search()))
 
+    async def test_search_only_the_original_task_in_a_launch_prompt(self):
+        self.log("user", "[Working rules]\nCheck the diff.\n\n[Task]\nUse green")
+        self.log(
+            "user", "Review\n\nWithin the user's scope, investigate, choose safe defaults, ..."
+        )
+        self.assertEqual(
+            [m["text"] for m in (await self.search())["matches"]], ["Review", "Use green"]
+        )
+
     async def test_skip_oversized_tool_rows_and_page_to_older_dialogue(self):
         self.log("user", "Earlier choice")
         self.log("user", [{"type": "tool_result", "content": "X" * 140000}])

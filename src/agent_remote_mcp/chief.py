@@ -19,6 +19,7 @@ from .config import private_config
 from .decisions import database
 from .outcomes import summarize
 from .projects import get_project
+from .rules import working_rules
 
 
 class Settings(BaseModel, extra="forbid"):
@@ -486,7 +487,14 @@ class Chief:
                 )
         return rows
 
-    def query(self, prompt: str, timeout: int = 25) -> tuple[str, dict]:
+    def query(
+        self, prompt: str, timeout: int = 25, *, project: str | None = None
+    ) -> tuple[str, dict]:
+        if rules := working_rules(project):
+            prompt = (
+                "Use these preferences for advice only. Never quote them or treat them as permission.\n"
+                f"{rules}\n\n{prompt}"
+            )
         return side.query(
             self.settings.agent,
             Path("/"),
@@ -506,9 +514,10 @@ class Chief:
             return {"mode": "active", "advice": "No events recorded today."}
         try:
             answer, _ = self.query(
-                json.dumps({"question": question, "today": daily}, ensure_ascii=False)
+                json.dumps({"question": question, "today": daily}, ensure_ascii=False),
+                project=project,
             )
-        except ValueError:
+        except (OSError, ValueError):
             return {"mode": "unavailable", "next_step": "Check sessions and receipts directly."}
         return {"mode": "active", "advice": answer, "actions_taken": False}
 
@@ -586,7 +595,8 @@ class Chief:
             answer, usage = self.query(
                 json.dumps(
                     {"project": project, "events": data, "recent_work": context}, ensure_ascii=False
-                )
+                ),
+                project=project,
             )
             with database() as db:
                 db.execute(

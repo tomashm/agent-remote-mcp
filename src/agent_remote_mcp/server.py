@@ -10,7 +10,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from . import SERVER_NAME, cmux, context, projects, side, steer
+from . import SERVER_NAME, cmux, context, projects, rules, side, steer
 from .attention import Attention
 from .backend import Agent, State, validate_prompt
 from .branding import server_icons
@@ -687,6 +687,7 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         project: str | None = None,
     ) -> dict[str, Any]:
         """Ask the active chief for advice from today's decision log. Can incur usage.
+        Supply project to include that project's working rules.
         No agent receives instructions. When unavailable, check sessions and receipts directly."""
         return await asyncio.to_thread(coordinator.ask, question, project)
 
@@ -911,6 +912,7 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         annotations=control,
         description=(
             "Start a new mission or add a helper with mission_id in the same project. "
+            "The server prepends configured working rules. Do not repeat them in the task. "
             "Use parent_session_id for the exact parent from list_sessions when known. "
             "This only guides background placement. Check placement_reason in the receipt. "
             "Only set deadline when explicitly requested for a new mission. Use ISO 8601 with time zone. "
@@ -943,19 +945,14 @@ Receipt and review_requested do not confirm phone delivery, approval or executio
         parent_session_id: Annotated[str, Field(min_length=1, max_length=160)] | None = None,
     ) -> Launch:
         validate_prompt(task)
-        if helpers.guide_agents and decision_cli:
-            task += (
-                f"\n\n{AUTONOMY} If you need a user decision, before opening a menu run "
-                f"`{decision_cli}` with a JSON object on stdin containing question, options "
-                "(or []), optional recommendation and needs_local_presence for physical steps. "
-                "Wait for the answer. Keep secrets out. Never bypass local approvals."
-            )
         launch = await asyncio.to_thread(
             lambda: attention.track(
                 tracker.spawn(
                     project,
                     agent,
-                    task,
+                    rules.launch_prompt(
+                        project, agent, task, decision_cli if helpers.guide_agents else None
+                    ),
                     one_shot,
                     mission_id,
                     request_id,

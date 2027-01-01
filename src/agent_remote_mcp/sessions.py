@@ -25,7 +25,7 @@ from .backend import (
     visible_prompt,
 )
 from .direct import Direct
-from .local import run
+from .local import diagnostic, run
 from .projects import get_project
 
 CLAUDE_STATES: dict[str, State] = {
@@ -70,10 +70,11 @@ def merge_reports(rows: list[Live], roots: dict[str, Path] | None) -> Live | Non
     native = [r for r in rows if not r.terminal]
     terminals = [r for r in rows if r.terminal]
     if roots and len(terminals) == 1:
-        terminal = terminals[0]
-        if launch := cmux.launch_root(terminal, roots, native):
-            terminals = [replace(terminal, cwd=launch)]
-            rows = native + terminals
+        terminal = cmux.anchored_session(terminals[0], roots, native)
+        if not terminal.terminal:
+            return terminal
+        terminals = [terminal]
+        rows = native + terminals
     if len(rows) == 1:
         return rows[0]
     directories = {row.cwd for row in rows}
@@ -152,11 +153,17 @@ def discover(
             groups.setdefault(row.id, []).append(row)
 
     results = []
+    conflict = False
     for group in groups.values():
         session = merge_reports(group, roots)
         if session is not None:
             results.append(session)
-    if len(results) != len(groups):
+        elif roots is None or any(project_root(roots, r.cwd) for r in group):
+            conflict = True
+            diagnostic(
+                group[0], "discovery", "Conflicting project reports without a verified launch."
+            )
+    if conflict:
         warnings.append("Skipped session IDs reported in conflicting projects.")
     return results, warnings
 
@@ -359,6 +366,12 @@ class Sessions:
                 result = herdr.message(session, text)
         except DeliveryUnconfirmed as exc:
             result = {"session_id": session.id, "delivery": "unknown", "delivery_note": str(exc)}
+            diagnostic(session, "delivery", "No verified receipt. Do not replay.")
+        except (ValueError, OSError):
+            diagnostic(
+                session, "delivery", "Adapter could not confirm the recipient or accept input."
+            )
+            raise
         if result["delivery"] not in ("read", "delivered") and not result.get("_activity"):
             report, _ = recovery.inspect(session)
             report["attempts"].insert(0, "native queue" if session.loaded else "agent delivery")

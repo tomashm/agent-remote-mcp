@@ -15,6 +15,7 @@ from typing import Any
 from . import cmux, herdr, monitor, waiting
 from .backend import AGENTS, Live, NotIdle, choice_visible, startup_prompt, timestamp
 from .decisions import ACK_TIMEOUT, Decisions, database
+from .local import diagnostic
 from .notifications import batch_message, subject
 from .sessions import describe
 from .waiting import local_prompt
@@ -478,6 +479,8 @@ class Attention:
                                 reason = cmux.wake_blocker(session)
                                 if not reason and (project, sid) in self.inbox.pending():
                                     reason = "Answer the pending decision first."
+                                if reason:
+                                    diagnostic(session, "wake", reason)
                                 chief = self.inbox if row["root"] in proactive else None
                                 if (
                                     not reason
@@ -493,8 +496,10 @@ class Attention:
                                     reason = "Waiting for the agent to check its inbox."
                             elif status == "failed":
                                 reason = "The terminal reported failed delivery."
+                                diagnostic(session, "delivery", reason)
                         except (OSError, ValueError, KeyError, TypeError):
                             reason = "Could not verify the inbox or a safe wake-up."
+                            diagnostic(session, "delivery", reason)
                 if status in ("delivered", "read"):
                     self.confirmed(row, status)
                     continue

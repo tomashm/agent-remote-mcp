@@ -1,4 +1,4 @@
-"""Verify a Codex input row independently of the cmux sidebar and transcript."""
+"""Verify visible terminal input from cursor position, layout and cell styles."""
 
 import re
 
@@ -109,3 +109,47 @@ def read(surface: str, workspace: str) -> str | None:
         return content(grid) if grid else None
     except (ValueError, KeyError, TypeError, AttributeError, IndexError):
         return None
+
+
+def claude_input(surface: str, workspace: str, line: str) -> str | None:
+    """Match the captured single-line field to a fresh frame. None means inconclusive."""
+    grid = frame(surface, workspace)
+    if not grid:
+        return None
+    try:
+        cursor = grid["cursor"]
+        y = cursor["row"]
+        if (
+            grid["anchor"] != "screen"
+            or not grid["full"]
+            or not cursor["visible"]
+            or not 0 < y < grid["rows"] - 1
+        ):
+            return None
+        styles = {style["id"]: style for style in grid["styles"]}
+        rows = {i: [] for i in (y - 1, y, y + 1)}
+        for span in grid["row_spans"]:
+            if span["row"] in rows:
+                rows[span["row"]].append(span)
+        for i in (y - 1, y + 1):
+            if "".join(span["text"] for span in rows[i]) != "─" * grid["columns"]:
+                return None
+        end = 0
+        text = ""
+        faint = set()
+        for span in rows[y]:
+            if span["column"] != end or span["cell_width"] <= 0:
+                return None
+            end += span["cell_width"]
+            text += span["text"]
+            if end > 2:
+                faint.add(styles[span["style_id"]]["faint"])
+        if not text.startswith(("❯ ", "❯\u00a0")) or text.rstrip() != line.rstrip():
+            return None
+        if cursor["column"] == 2 and (end == 2 or faint == {True}):
+            return ""
+        if cursor["column"] == end and faint == {False}:
+            return text[2:]
+    except (KeyError, TypeError, ValueError, IndexError):
+        pass
+    return None

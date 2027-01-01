@@ -35,7 +35,7 @@ from .backend import (
     uuid,
     visible_prompt,
 )
-from .local import cmux, cmux_path, rpc, run
+from .local import cmux, cmux_path, diagnostic, rpc, run
 
 
 class InboxUnavailable(ValueError):
@@ -47,27 +47,63 @@ def workspace_marker(workspace_id: object) -> Path | None:
     return Path.home() / ".cache/agent-remote-mcp/cmux-workspaces" / uid if uid else None
 
 
-def launch_root(session: Live, roots: dict[str, Path], native: Sequence[Live] = ()) -> Path | None:
-    """Keep a verified launch anchored when the terminal enters a selected subproject."""
+def surface_process(session: Live) -> bool:
+    """Verify the PID on exactly one surface, including its workspace."""
+    tab = session.terminal
+    if not tab or not tab.workspace_id or not session.pid or tab.recovered:
+        return False
+    try:
+        tree = cmux("top", "--all", "--json", "--id-format", "uuids")
+        matches = [
+            (workspace["id"], surface["id"])
+            for window in tree["windows"]
+            for workspace in window["workspaces"]
+            for pane in workspace["panes"]
+            for surface in pane["surfaces"]
+            if session.pid in surface.get("top_level_pids", [])
+            and session.pid in surface.get("cmux_process_pids", [])
+        ]
+        return (
+            len(matches) == 1
+            and same_uuid(matches[0][0], tab.workspace_id)
+            and same_uuid(matches[0][1], tab.target)
+        )
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def anchored_session(session: Live, roots: dict[str, Path], native: Sequence[Live] = ()) -> Live:
+    """Keep a verified launch anchored when the terminal changes directories."""
     terminal = session.terminal
-    if not terminal or terminal.adapter != "cmux" or not session.pid:
-        return None
+    if not terminal or terminal.recovered or terminal.adapter != "cmux" or not session.pid:
+        return session
     launch = terminal.launch_cwd
     if (
         not launch
-        or roots.get(launch.name) != launch
-        or launch not in session.cwd.parents
+        or launch == session.cwd
+        or project_root(roots, launch) is None
         or any(r.pid != session.pid or r.cwd != launch for r in native)
     ):
-        return None
+        return session
     current = project_root(roots, session.cwd)
     marker = workspace_marker(terminal.workspace_id)
-    if not current or current == launch or not marker:
-        return None
+    if not marker or current == project_root(roots, launch):
+        return session
+    if not current or launch not in session.cwd.parents:
+        if not native:
+            return session
+        if not surface_process(session):
+            # Keep the independently registered session, without the unverified terminal.
+            if len(native) == 1 and marker.is_file():
+                diagnostic(
+                    session, "discovery", "Launch confirmed but terminal process unavailable."
+                )
+                return native[0]
+            return session
     # For pre-existing workspaces, verify the native process is still on this terminal.
-    if marker.is_file() or (native and foreground_pid(terminal.tty, session.agent) == session.pid):
-        return launch
-    return None
+    elif not marker.is_file() and not (native and foreground(session)):
+        return session
+    return replace(session, cwd=launch)
 
 
 def spawn(
@@ -129,7 +165,7 @@ def spawn(
         else:
             # A startup prompt may appear before the first session hook.
             return startup(workspace, agent, not payload.exists())
-    if row.agent != agent or (row.cwd != root and launch_root(row, roots) != root):
+    if row.agent != agent or anchored_session(row, roots).cwd != root:
         raise ValueError("Unexpected agent or project. Check cmux before retrying.")
     return replace(row, cwd=root)
 
@@ -442,8 +478,10 @@ def foreground(session: Live) -> bool:
     terminal = session.terminal
     if not terminal or not session.pid or terminal.recovered:
         return False
-    if terminal.tty or session.agent != "codex" or not terminal.workspace_id:
+    if terminal.tty or session.agent not in ("codex", "claude") or not terminal.workspace_id:
         return foreground_pid(terminal.tty, session.agent) == session.pid
+    if session.agent == "claude" and not surface_process(session):
+        return False
     # A workspace initial command can sit under login without cmux shell integration.
     # Only trust the exact registered process in the foreground group of its own tty.
     try:
@@ -463,7 +501,7 @@ def foreground(session: Live) -> bool:
             and owner == str(os.getuid())
             and status[0] not in "TZ"
             and re.fullmatch(r"tty[\w.-]+|pts/\d+", tty)
-            and Path(command).name == "codex"
+            and Path(command).name == session.agent
             and (group == pid or run("ps", "-p", parent, "-o", "comm=").strip() == "/usr/bin/login")
         )
     except (ValueError, OSError):
@@ -556,6 +594,20 @@ def claude_composer(view: str) -> tuple[str, int] | None:
     return None
 
 
+def claude_field(session: Live, info: dict, view: str) -> str | None:
+    tab = session.terminal
+    if (
+        not tab
+        or not tab.workspace_id
+        or not same_uuid(tab.workspace_id, info.get("workspace_id"))
+        or dialog(info)
+        or not claude_composer(view)
+    ):
+        return None
+    row = next(line for line in reversed(view.splitlines()) if line.lstrip().startswith("❯"))
+    return composer.claude_input(tab.target, info["workspace_id"], row)
+
+
 def finished_claude(session: Live, info: dict) -> bool:
     """A stale lifecycle can survive Stop. Never restore controls on that evidence."""
     if (
@@ -637,6 +689,19 @@ def screen(session: Live) -> str:
         raise ValueError("There may be a draft in this terminal. Read replies without the screen.")
     if session.agent == "codex":
         viewport = codex_view(viewport)
+    elif session.agent == "claude" and not dialog(info) and visible_prompt("claude", viewport):
+        if info.get("blocks_typing") or claude_field(session, info, viewport) != "":
+            diagnostic(session, "screen", "Cannot distinguish a Claude draft from a suggestion.")
+            raise ValueError(
+                "There may be a draft in this terminal. Read replies without the screen."
+            )
+        # Omit the suggestion so plain-text readers see the same empty field.
+        lines = viewport.splitlines()
+        for index in reversed(range(len(lines))):
+            if lines[index].lstrip().startswith("❯"):
+                lines[index] = "❯ "
+                break
+        viewport = "\n".join(lines)
     return "\n".join(viewport.splitlines()[-24:])[-4000:]
 
 
@@ -949,6 +1014,10 @@ def wake_blocker(session: Live) -> str | None:
     return None
 
 
+class WakeBlocked(ValueError):
+    """A fixed explanation that is safe to log and return to the client."""
+
+
 def wake(session: Live, message_id: str, *, idle_only: bool = False) -> str:
     """Submit a wake-up only on the same idle agent. Never paste the message twice."""
     surface = target(session)
@@ -960,30 +1029,40 @@ def wake(session: Live, message_id: str, *, idle_only: bool = False) -> str:
             not current
             or current.id != session.id
             or not current.terminal
-            or current.cwd != session.cwd
+            or not session.terminal
+            or (
+                session.terminal.workspace_id
+                and not same_uuid(current.terminal.workspace_id, session.terminal.workspace_id)
+            )
+            or (
+                current.cwd != session.cwd
+                and not (current.terminal.launch_cwd == session.terminal.launch_cwd == session.cwd)
+            )
             or current.pid != session.pid
             or not current.pid
             or current.state not in ("idle", "unknown")
             or not current.can_send
-            or not foreground(current)
         ):
-            raise ValueError("Cannot verify the idle agent.")
+            raise WakeBlocked("Cannot verify the idle agent on the original surface.")
+        if not foreground(current):
+            raise WakeBlocked("Cannot verify the foreground agent.")
         info = input_state(current)
         if current.state == "unknown":
             if session.state != "unknown" or not verified_composer(current, info):
-                raise ValueError("Cannot verify the idle prompt.")
+                raise WakeBlocked("Cannot verify the idle prompt.")
         elif (
             not info.get("agent")
             or dialog(info)
-            or (idle_only and info.get("lifecycle") == "running")
+            or ((idle_only or session.agent == "claude") and info.get("lifecycle") == "running")
         ):
-            raise ValueError("The terminal is blocked.")
+            raise WakeBlocked("The terminal is blocked.")
         return info
 
     info = check()
     if info.get("blocks_typing") or not prompt_empty(session, info):
         return "A draft or blocked prompt prevents a safe wake-up."
-    if choice_visible(run("cmux", "read-screen", "--surface", surface)):
+    before = run("cmux", "read-screen", "--surface", surface)
+    if choice_visible(before):
         return "A terminal selection needs attention."
     if (
         session.agent == "codex"
@@ -994,6 +1073,41 @@ def wake(session: Live, message_id: str, *, idle_only: bool = False) -> str:
         return "Wake-up sent. Pickup is still pending." if submitted else ""
     if outgoing(session, message_id)["state"] != "queued":
         return ""
+    if session.agent == "claude":
+        if claude_field(session, info, before) != "":
+            return "Cannot verify an empty Claude prompt."
+
+        def intact() -> bool:
+            current = check()
+            if current.get("state") != "draft" or current.get("draft_length", len(nudge)) != len(
+                nudge
+            ):
+                return False
+            view = run("cmux", "read-screen", "--surface", surface)
+            return claude_field(session, current, view) == nudge
+
+        run("cmux", "send", "--surface", surface, "--paste", "--", nudge)
+        time.sleep(0.35)
+        queued = outgoing(session, message_id)["state"] == "queued"
+        if not intact():
+            return "The wake-up text was incomplete or edited. Enter was withheld."
+        if queued:
+            run("cmux", "send-key", "--surface", surface, "enter")
+            time.sleep(0.35)
+            # Once work starts the field belongs to the agent again.
+            try:
+                if not intact():
+                    return "Wake-up sent. Pickup is still pending."
+            except WakeBlocked:
+                return "Wake-up sent. Pickup is still pending."
+        # The listener collected the message during paste, or Enter had no effect.
+        # Clear only our exact, unedited line with its cursor still at the end.
+        run("cmux", "send-key", "--surface", surface, "ctrl+u")
+        time.sleep(0.15)
+        if claude_field(session, check(), run("cmux", "read-screen", "--surface", surface)) != "":
+            raise WakeBlocked("Could not confirm prompt cleanup. Check the terminal.")
+        return "Unsubmitted wake-up cleared. Check the terminal." if queued else ""
+
     run("cmux", "send", "--surface", surface, "--paste", "--", nudge)
     time.sleep(0.35)
     info = check()
@@ -1026,12 +1140,14 @@ def confirm(session: Live, message_id: str, *, idle_only: bool = False) -> dict:
         if state in ("read", "delivered"):
             return {**receipt, "delivery": state}
         if state == "failed":
+            diagnostic(session, "delivery", "The terminal reported failed delivery.")
             return {
                 **receipt,
                 "delivery": "failed",
                 "delivery_note": "Not delivered. cmux reported failure.",
             }
         if state != "queued":
+            diagnostic(session, "delivery", "Cannot verify the inbox receipt.")
             return {
                 **receipt,
                 "delivery": "unknown",
@@ -1040,6 +1156,8 @@ def confirm(session: Live, message_id: str, *, idle_only: bool = False) -> dict:
         if attempt == 2 and session.pid:
             try:
                 reason = wake(session, message_id, idle_only=idle_only) or reason
+            except WakeBlocked as exc:
+                reason = str(exc)
             except (OSError, ValueError, KeyError, TypeError):
                 reason = (
                     "The agent is working. Waiting for its next inbox check."
@@ -1048,6 +1166,7 @@ def confirm(session: Live, message_id: str, *, idle_only: bool = False) -> dict:
                 )
         if attempt < 7:
             time.sleep(0.25)
+    diagnostic(session, "wake", reason)
     return {
         **receipt,
         "delivery": "queued",

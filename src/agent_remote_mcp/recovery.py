@@ -4,6 +4,7 @@ import re
 
 from . import cmux, herdr
 from .backend import Live, choice_visible, startup_prompt, visible_prompt
+from .local import diagnostic
 
 
 def inspect(session: Live, *, reveal: bool = False) -> tuple[dict, str | None]:
@@ -91,3 +92,6 @@ def apply(session: Live, row: dict, *, reveal: bool = False) -> None:
         row.update(state=state, can_interrupt=False)
     if reveal:
         row["screen"] = screen
+        if screen is None:
+            reason = "No bound terminal." if not session.terminal else "No verified screen capture."
+            diagnostic(session, "screen", report.get("needs_user") or reason)

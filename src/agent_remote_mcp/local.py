@@ -1,10 +1,26 @@
 """Run local tools. Never forward a command line from an MCP client."""
 
 import json
+import logging
 import os
 import subprocess
+import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+from .backend import Live, uuid
+
+
+def diagnostic(session: Live, action: str, reason: str) -> None:
+    """Record fixed categories only. Keep drafts, paths and subprocess output private."""
+    tag = f"{session.agent}/{(uuid(session.uid) or 'unknown')[:8]}"
+    _report(tag, action, reason, int(time.monotonic() // 60))
+
+
+@lru_cache(maxsize=256)
+def _report(tag: str, action: str, reason: str, minute: int) -> None:
+    logging.getLogger(__name__).warning("%s %s: %s", tag, action, reason)
 
 
 def cmux_path() -> str:
